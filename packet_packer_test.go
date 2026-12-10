@@ -409,6 +409,40 @@ func TestPackConnectionCloseCoalesced(t *testing.T) {
 	t.Run("server", func(t *testing.T) { testPackConnectionCloseCoalesced(t, protocol.PerspectiveServer) })
 }
 
+// A client that closes while it still holds the Initial keys, as one does when
+// it closes right after its handshake completes and before it has sent a
+// Handshake packet, also holds the 1-RTT keys. Its close datagram coalesces an
+// Initial, a Handshake and a 1-RTT packet, and the Initial is padded to fill
+// the datagram. The padding must count the 1-RTT packet's AEAD overhead too:
+// counted without it, the datagram was larger than the max packet size by that
+// overhead (16 bytes with a real AEAD), and a path at the smallest MTU drops it.
+func TestPackConnectionCloseClientWith1RTTKeysFitsTheMaxPacketSize(t *testing.T) {
+	const maxPacketSize protocol.ByteCount = 1200
+	mockCtrl := gomock.NewController(t)
+	tp := newTestPacketPacker(t, mockCtrl, protocol.PerspectiveClient)
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionInitial).Return(protocol.PacketNumber(1), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.EncryptionInitial).Return(protocol.PacketNumber(1))
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(2), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.EncryptionHandshake).Return(protocol.PacketNumber(2))
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(3), protocol.PacketNumberLen2)
+	tp.pnManager.EXPECT().PopPacketNumber(protocol.Encryption1RTT).Return(protocol.PacketNumber(3))
+	tp.sealingManager.EXPECT().GetInitialSealer().Return(newMockShortHeaderSealer(mockCtrl), nil)
+	tp.sealingManager.EXPECT().GetHandshakeSealer().Return(newMockShortHeaderSealer(mockCtrl), nil)
+	tp.sealingManager.EXPECT().Get0RTTSealer().Return(nil, handshake.ErrKeysDropped)
+	tp.sealingManager.EXPECT().Get1RTTSealer().Return(newMockShortHeaderSealer(mockCtrl), nil)
+	p, err := tp.packer.PackApplicationClose(&qerr.ApplicationError{
+		ErrorCode:    0x1337,
+		ErrorMessage: "foobar",
+	}, maxPacketSize, protocol.Version1)
+	require.NoError(t, err)
+	require.Len(t, p.longHdrPackets, 2)
+	require.NotNil(t, p.shortHdrPacket)
+	require.Equal(t, protocol.PacketTypeInitial, p.longHdrPackets[0].header.Type)
+	require.Equal(t, protocol.PacketTypeHandshake, p.longHdrPackets[1].header.Type)
+	// padded to fill the datagram, and no larger
+	require.Equal(t, maxPacketSize, p.buffer.Len())
+}
+
 func testPackConnectionCloseCoalesced(t *testing.T, pers protocol.Perspective) {
 	const maxPacketSize protocol.ByteCount = 1234
 	mockCtrl := gomock.NewController(t)
