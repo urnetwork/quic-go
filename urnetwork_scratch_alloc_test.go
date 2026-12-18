@@ -360,3 +360,13 @@ func TestUrnetworkScratchAllocStreamDeadlineTimer(t *testing.T) {
 func TestUrnetworkScratchAllocReceivedStreamFrame(t *testing.T) {
 	requireNoScratchAllocBy(t, "stream", measureScratchAllocTestStream(t), "quic-go.(*ReceiveStream).handleStreamFrameImpl")
 }
+
+// The packet buffers, STREAM frames and sent packets a connection's messages
+// cycle through are kept across collections (utils.FreeList): after one,
+// nothing is allocated for them, by a pool or for new ones. A sync.Pool,
+// which every collection empties, allocated its per-P array and its chain
+// again, and new items, for the first messages after each.
+func TestUrnetworkScratchAllocFreeLists(t *testing.T) {
+	requireNoScratchAllocUnder(t, "stream", measureScratchAllocTestStream(t), "sync.(*Pool)")
+	requireNoScratchAllocUnder(t, "datagram", measureScratchAllocTestDatagram(t), "sync.(*Pool)")
+}

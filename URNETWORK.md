@@ -32,6 +32,10 @@ with:
   - a message's scratch: the deadline timer of a stream, in
     `send_stream.go` and `receive_stream.go`; a received STREAM frame's
     callback, in `receive_stream.go` and `internal/wire/stream_frame.go`;
+    free lists that collections don't empty, the added
+    `internal/utils/urnetwork_free_list.go`, in front of the pools of
+    `buffer_pool.go`, `internal/wire/pool.go` and
+    `internal/ackhandler/packet.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -707,6 +711,28 @@ stood: the run loop's timers (see the run loop timer above), then:
   `StreamFrame.PutBackFunc` returns `PutBack` as a func value made once for a
   pooled frame, which the pool reuses, and none for a frame not from the
   pool, whose `PutBack` does nothing.
+- Free lists that collections don't empty (`internal/utils/urnetwork_free_list.go`).
+  Packet buffers, STREAM frames and sent packets came from `sync.Pool`s, and
+  a collection empties every pool: it drops what a pool held two collections
+  ago, and the first `Get` or `Put` on each pool after it allocates the pool's
+  per-P array and its first chain links again, so a connection allocated for
+  its first messages after each collection, and what the pools held was
+  bounded by nothing but the collections. `utils.FreeList` keeps up to a fixed
+  count of free items in four shards, each behind its own lock (a first pass
+  skips a shard another goroutine holds), in front of a `sync.Pool` that
+  takes what doesn't fit, as it took all of it. A `Get` that finds the list
+  empty and makes a new item also makes as many as the list ever made, or at
+  least a list's least growth (`GrowAtLeast`), into the list, up to its
+  count, so a growing working set makes its items in a few steps and keeps as
+  many again as its largest. The counts, the same on every platform: 64
+  packet buffers of 1,452 bytes (about 93 KiB), 16 made ahead at the first
+  miss, a send queue's and a read batch's worth, and 16 of 20 KiB for GSO
+  batches, 10 made ahead, what a send queue, its write and the batch being
+  packed hold (`buffer_pool.go`), 64 STREAM frames with their 1,452-byte
+  buffers (`internal/wire/pool.go`), 256 sent packets
+  (`internal/ackhandler/packet.go`). What a process holds free is bounded by
+  them while it uses no more; a burst beyond them goes to the pools, as
+  before.
 
 ### Tests
 
@@ -725,4 +751,13 @@ or by the functions it names, both endpoints counted:
   timer for each call);
 - `TestUrnetworkScratchAllocReceivedStreamFrame`: nothing allocated by
   `handleStreamFrameImpl` (128 bytes a stream message, a closure for each
-  frame).
+  frame);
+- `TestUrnetworkScratchAllocFreeLists`: nothing allocated under a
+  `sync.Pool` after the collection before the counted messages (206-337
+  bytes a stream message with the pools alone).
+
+`internal/utils/urnetwork_free_list_test.go`: the items put back are got again
+after two collections with none made; the list holds at most its count; a
+miss makes as many again into the list, or its least growth, up to its
+count; eight goroutines getting and putting at once leave a consistent
+count.

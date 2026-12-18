@@ -1,10 +1,9 @@
 package ackhandler
 
 import (
-	"sync"
-
 	"github.com/urnetwork/quic-go/internal/monotime"
 	"github.com/urnetwork/quic-go/internal/protocol"
+	"github.com/urnetwork/quic-go/internal/utils"
 )
 
 type packetWithPacketNumber struct {
@@ -35,10 +34,16 @@ func (p *packet) IsAckEliciting() bool {
 	return len(p.StreamFrames) > 0 || len(p.Frames) > 0
 }
 
-var packetPool = sync.Pool{New: func() any { return &packet{} }}
+// urnetwork: free packets are kept across collections, up to a count, in
+// front of a sync.Pool that takes the rest (utils.FreeList, URNETWORK.md, "A
+// message's scratch"): 256, about 24 KiB, as many as a connection has in
+// flight on a fast path.
+const packetFreeListCount = 256
+
+var packetPool = utils.NewFreeList(packetFreeListCount, func() *packet { return &packet{} })
 
 func getPacket() *packet {
-	p := packetPool.Get().(*packet)
+	p := packetPool.Get()
 	p.StreamFrames = nil
 	p.Frames = nil
 	p.LargestAcked = 0
