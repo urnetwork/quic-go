@@ -211,11 +211,8 @@ type Conn struct {
 
 	peerParams *wire.TransportParameters
 
-	timer *time.Timer
-	// urnetwork: the deadline timer is armed for, and whether its value is still to be received
-	// (resetTimer)
-	timerDeadline monotime.Time
-	timerPending  bool
+	// urnetwork: the run loop's timers, which wait for its deadline (resetTimer)
+	timers connLoopTimers
 	// keepAlivePingSent stores whether a keep alive PING is in flight.
 	// It is reset as soon as we receive a packet from the peer.
 	keepAlivePingSent bool
@@ -591,9 +588,7 @@ func (c *Conn) run() (err error) {
 		}
 	}()
 
-	c.timerDeadline = c.idleTimeoutStartTime().Add(c.config.HandshakeIdleTimeout)
-	c.timer = time.NewTimer(monotime.Until(c.timerDeadline))
-	c.timerPending = true
+	c.timers.start(c.idleTimeoutStartTime().Add(c.config.HandshakeIdleTimeout))
 
 	if err := c.cryptoStreamHandler.StartHandshake(c.ctx); err != nil {
 		return err
@@ -674,8 +669,12 @@ runLoop:
 			select {
 			case <-c.closeChan:
 				break runLoop
-			case <-c.timer.C:
-				c.timerPending = false
+			case <-c.timers.C():
+				// urnetwork: a fire for a deadline the loop no longer waits for wakes it for nothing
+				// (resetTimer)
+				if !c.timers.fired() {
+					continue
+				}
 			case <-c.sendingScheduled:
 			case <-sendQueueAvailable:
 			case <-c.notifyReceivedPacket:
@@ -769,7 +768,7 @@ runLoop:
 		}
 	}
 	c.logger.Infof("Connection %s closed.", c.logID)
-	c.timer.Stop()
+	c.timers.stop()
 	return closeErr.err
 }
 
@@ -877,23 +876,13 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 	return c.lastPacketReceivedTime.Add(keepAliveInterval)
 }
 
-// urnetwork: arms c.timer to fire at deadline, the instant c.timer.Reset(monotime.Until(deadline)) arms it for.
-// A timer still pending for that deadline is left as it is, and another deadline gets a new timer. The run loop
-// calls this on each iteration, and a Reset of a timer that is still in the runtime's timer heap makes its P scan
-// every timer in the heap (runtime.(*timers).adjust): a channel timer stays there between the loop's waits until
-// it fires or is stopped. A new timer is one insert, and the stopped one leaves the heap at its time.
+// urnetwork: the run loop waits for deadline, the instant c.timer.Reset(monotime.Until(deadline)) armed a timer
+// for. The run loop calls this on each iteration, and a Reset of a timer that is still in the runtime's timer heap
+// makes its P scan every timer in the heap (runtime.(*timers).adjust), while a new timer for each new deadline
+// allocated one. The loop's timers (connLoopTimers) keep a timer armed at or before the deadline, and move a
+// timer in the heap only when every one they keep is in use for a later deadline.
 func (c *Conn) resetTimer(deadline monotime.Time) {
-	if c.timerPending && deadline == c.timerDeadline {
-		return
-	}
-	// urnetwork: the stop of a pending timer, which leaves it in its P's heap
-	// as a zombie, is counted for the timer census (URNETWORK.md)
-	if c.timer.Stop() {
-		TimerCensusStop(TimerCensusSiteConnTimer)
-	}
-	c.timer = time.NewTimer(monotime.Until(deadline))
-	c.timerDeadline = deadline
-	c.timerPending = true
+	c.timers.reset(deadline)
 }
 
 func (c *Conn) maybeResetTimer() {

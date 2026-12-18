@@ -6,7 +6,8 @@ v0.61.0` (module zip `h1:ui88A53s8MSVYLC56en0KQ17HARk+9986Dn0SBfKNvA=`)
 with:
 
 - these narrowly scoped changes, each described below:
-  - the run loop timer, in `connection.go`;
+  - the run loop timer, in `connection.go` with the added
+    `urnetwork_conn_timers.go`;
   - one GOAWAY per connection in a graceful http3 shutdown, in
     `http3/server.go`;
   - the header phase of an http3 request stream, in `http3/server.go` with
@@ -43,6 +44,7 @@ with:
   upstream's workflows ran them, and the module zip never held them.
 
 The tests of the changes are the added `urnetwork_conn_timer_test.go`,
+`urnetwork_scratch_alloc_test.go`,
 `urnetwork_conn_group_test.go`, `urnetwork_conn_group_oob_test.go`,
 `urnetwork_conn_group_linux_test.go`, `urnetwork_queue_limits_test.go`,
 `urnetwork_handshake_trace_test.go`,
@@ -101,27 +103,48 @@ A connection's run loop calls `maybeResetTimer` on each iteration, and
 upstream re-arms the loop's timer with `c.timer.Reset(monotime.Until(deadline))`
 whether the deadline changed or not. The loop waits on the timer's channel in
 a select, so the channel timer is in the runtime's timer heap while the loop
-waits, and stays there between waits until it fires or is stopped. A `Reset`
-of a timer in the heap to another time makes its P scan every timer in the
-heap (`runtime.(*timers).adjust`). In a connect process, with about 32,000
-timers per P, these resets were 37–54% of the re-arms that cause those scans
-(CPUOPT4 Part A §3.4).
+waits, and stays there between waits until it fires or its time passes. A
+`Reset` of a timer in the heap to another time makes its P scan every timer in
+the heap once that time comes (`runtime.(*timers).adjust`), and the loop's
+deadlines are often a few milliseconds out. In a connect process, with about
+32,000 timers per P, these resets were 37–54% of the re-arms that cause those
+scans (CPUOPT4 Part A §3.4). Arming a new timer for each new deadline instead,
+as this fork first did, allocated a timer, about 200 bytes, three to four
+times for each message a connection sent and received (connect's
+`memory_bound_scratch_transport_test.go`, 2026-12-18).
 
-The change, all in `connection.go`:
+So the loop keeps up to four timers (`connLoopTimers`, in the added
+`urnetwork_conn_timers.go`) and waits on one of them, the active timer, which
+is never armed later than the loop's deadline:
 
 - `resetTimer(deadline)` replaces the three `Reset` calls in
-  `maybeResetTimer`. A timer still pending for the same deadline is kept: it
-  fires at that deadline, which is when the `Reset` would have armed it for,
-  and if the deadline has passed its value is received at once, as the `Reset`
-  made it fire at once. Any other deadline, or the same deadline after the
-  timer fired, stops the timer and arms a new one with `time.NewTimer` for that
-  deadline. The stopped timer leaves the heap at its time; the new one is an
-  insert.
-- The `Conn` keeps `timerDeadline` and `timerPending`, set where the timer is
-  armed; the run loop clears `timerPending` when it receives from the timer's
-  channel.
+  `maybeResetTimer`. A deadline at or after the active timer's keeps the timer
+  as it is: it fires at the deadline, or before it, for a deadline the loop no
+  longer waits for.
+- The run loop asks `fired` when it receives from the active timer's channel.
+  A fire for an earlier deadline than the loop's wakes the loop for nothing: it
+  goes back to the top of the loop, as a wake on a received packet that
+  processed none does, re-arms the timer for its deadline and waits on. The
+  loop's work after a wait runs only for the deadline it waited for.
+- A timer that fired is re-armed with `Reset`: the fire took it out of the
+  heap, so the `Reset` is an insert when the loop waits on it.
+- A deadline earlier than the active timer's parks the active timer as it is,
+  unwatched, and waits on another: one parked for that deadline; else one
+  whose time passed a millisecond ago or more, which its P has taken out of
+  its heap at its next timer check, re-armed; else the parked one armed latest
+  before the deadline, which fires early for nothing; else a new timer, while
+  the set holds fewer than four; else the active timer is `Reset` for the
+  deadline, the one case that may set off a scan, as upstream's every re-arm
+  could.
+- The loop stops every timer it keeps as it ends.
 
-No deadline computation, wake-up condition or timer instant changes.
+So the loop wakes for each deadline at the instant it did, and its work then
+is the same; no deadline computation or wake-up condition changes, and a timer
+never fires after the loop's deadline. A connection holds up to four timers
+where it held one, and the loop may wake early for nothing, at most once each
+time it armed a timer, as a deadline moved later before it came. A message
+round trip arms no new timer once a connection has the timers its deadlines
+use.
 
 ### Tests
 
@@ -129,14 +152,22 @@ No deadline computation, wake-up condition or timer instant changes.
 the repository root:
 
 - under virtual time, a loop like the connection's, with deadlines that stay,
-  move earlier or later, or are already due, and events that wake the loop
-  first, fires at the same instants with `resetTimer` as with upstream's
-  `Reset`, over 100 seeds of 1,000 iterations;
-- an unchanged pending deadline keeps its timer; a changed one, or one whose
-  timer fired, gets a new timer and the last is stopped.
+  move earlier or later, are already due or far out, and events that wake the
+  loop first, re-arming as the run loop does on a fire for nothing, wakes for
+  its deadline at the same instants with `resetTimer` as with upstream's
+  `Reset`, over 100 seeds of 1,000 iterations, and wakes for nothing in some;
+- a later deadline keeps the timer; earlier ones wait on new timers up to
+  four, then the active one is moved; a timer that fired is re-armed and fires
+  at its deadline; a parked timer before the deadline is waited on, and its
+  early fire is reported stale; a parked timer whose time passed is armed
+  again.
 
-The upstream suite passes: `go test -short .` here ran 742 tests with this
-change.
+`urnetwork_scratch_alloc_test.go` (`TestUrnetworkScratchAllocConnTimer`): an
+established client and server on a simulated network in a synctest bubble
+exchange 64 stream messages of 4 KiB and 64 DATAGRAMs of 500 bytes, each way,
+after 32 to warm up, with every allocation sampled; nothing is allocated under
+`resetTimer`. Arming a new timer for each deadline allocated 1,038 bytes a
+stream message there.
 
 ## One GOAWAY per connection in a graceful http3 shutdown
 
@@ -499,10 +530,11 @@ The change:
   a wait that never blocked, because a wake was already queued (such as the
   wake `SetReadDeadline` leaves), finds the timer in no heap and is an insert;
   the census can't tell the two apart.
-- The run loop timer (`connection.go`): `resetTimer` stops a pending timer and
-  arms a new one, and never moves a pending timer (see the run loop timer
-  above), so it counts only those stops. A timer that fired, or a pending one
-  kept for its unchanged deadline, counts nothing.
+- The run loop timer (`connLoopTimers`): `resetTimer` counts the `Reset` of a
+  timer that may still be in a heap, the active timer moved when every timer
+  is in use or a parked one whose time passed, with the time then left to the
+  deadline (see the run loop timer above). A kept timer, one that fired and is
+  re-armed, and a new one count nothing.
 - An http3 server connection's idle timer (`http3/server_conn.go`) counts the
   Reset when the connection's last request stream ends, with the idle timeout,
   and the stops of a pending timer when a request stream starts and in
@@ -532,8 +564,9 @@ the goroutines of its synctest bubble make, since the census is process-wide:
   record one Reset for each wake that leaves them waiting, with the time then
   left to the deadline, and one stop of their pending timer as they return;
   one that its deadline ends records no stop;
-- `resetTimer` records a stop when it replaces a pending timer, and nothing
-  for an unchanged deadline or a timer that fired;
+- `resetTimer` records a Reset when it moves the active timer with every
+  timer in use, or re-arms a parked one whose time passed, and nothing for a
+  kept timer, a re-armed one that fired, or a new one;
 - over a simulated network, a request on an http3 connection records a stop
   at its start and a Reset with the idle timeout at its end; a request beside
   a held one records neither; the connection's close records a stop;
