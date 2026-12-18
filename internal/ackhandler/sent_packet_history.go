@@ -11,7 +11,9 @@ import (
 const maxSkippedPackets = 4
 
 type sentPacketHistory struct {
-	packets          []*packet
+	packets []*packet
+	// urnetwork: the whole array packets is in, from its start (appendPacket)
+	packetsArray     []*packet
 	pathProbePackets []packetWithPacketNumber
 	skippedPackets   []protocol.PacketNumber
 
@@ -32,7 +34,29 @@ func newSentPacketHistory(isAppData bool) *sentPacketHistory {
 	} else {
 		h.packets = make([]*packet, 0, 6)
 	}
+	h.packetsArray = h.packets[:cap(h.packets)]
 	return h
+}
+
+// urnetwork: appends p to packets. cleanupStart moves packets' start forward
+// in its array as the first packets leave, so its capacity shrinks; the append
+// that would grow it moves the packets back to the array's start instead when
+// they fill at most half of it, so the history reuses one array for as long as
+// it holds no more than half as many packets as the array (URNETWORK.md, "A
+// message's scratch").
+func (h *sentPacketHistory) appendPacket(p *packet) {
+	if len(h.packets) == cap(h.packets) {
+		if 0 < cap(h.packetsArray) && 2*len(h.packets) <= cap(h.packetsArray) {
+			n := copy(h.packetsArray, h.packets)
+			clear(h.packetsArray[n:])
+			h.packets = h.packetsArray[:n]
+		} else {
+			h.packets = append(h.packets, p)
+			h.packetsArray = h.packets[:cap(h.packets)]
+			return
+		}
+	}
+	h.packets = append(h.packets, p)
 }
 
 func (h *sentPacketHistory) checkSequentialPacketNumberUse(pn protocol.PacketNumber) {
@@ -50,7 +74,7 @@ func (h *sentPacketHistory) checkSequentialPacketNumberUse(pn protocol.PacketNum
 func (h *sentPacketHistory) SkippedPacket(pn protocol.PacketNumber) {
 	h.checkSequentialPacketNumberUse(pn)
 	if len(h.packets) > 0 {
-		h.packets = append(h.packets, nil)
+		h.appendPacket(nil)
 	}
 	if len(h.skippedPackets) == maxSkippedPackets {
 		h.skippedPackets = slices.Delete(h.skippedPackets, 0, 1)
@@ -60,7 +84,7 @@ func (h *sentPacketHistory) SkippedPacket(pn protocol.PacketNumber) {
 
 func (h *sentPacketHistory) SentPacket(pn protocol.PacketNumber, p *packet) {
 	h.checkSequentialPacketNumberUse(pn)
-	h.packets = append(h.packets, p)
+	h.appendPacket(p)
 	if p.Outstanding() {
 		h.numOutstanding++
 	}
@@ -68,7 +92,7 @@ func (h *sentPacketHistory) SentPacket(pn protocol.PacketNumber, p *packet) {
 
 func (h *sentPacketHistory) SentPathProbePacket(pn protocol.PacketNumber, p *packet) {
 	h.checkSequentialPacketNumberUse(pn)
-	h.packets = append(h.packets, &packet{isPathProbePacket: true})
+	h.appendPacket(&packet{isPathProbePacket: true})
 	h.pathProbePackets = append(h.pathProbePackets, packetWithPacketNumber{PacketNumber: pn, packet: p})
 }
 
@@ -223,7 +247,8 @@ func (h *sentPacketHistory) cleanupStart() {
 			return
 		}
 	}
-	h.packets = h.packets[:0]
+	// urnetwork: back to the array's start (appendPacket)
+	h.packets = h.packetsArray[:0]
 	h.firstPacketNumber = protocol.InvalidPacketNumber
 }
 

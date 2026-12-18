@@ -370,3 +370,18 @@ func TestUrnetworkScratchAllocFreeLists(t *testing.T) {
 	requireNoScratchAllocUnder(t, "stream", measureScratchAllocTestStream(t), "sync.(*Pool)")
 	requireNoScratchAllocUnder(t, "datagram", measureScratchAllocTestDatagram(t), "sync.(*Pool)")
 }
+
+// A sent packet's frames are composed in the packer's slices, copied into the
+// free packet's own as the packet is registered, and the sent packet history
+// reuses its array: nothing is allocated for them. Upstream composed each
+// packet's frames in new slices, which the packet then held, and the
+// history's array shrank from its front and was grown again.
+func TestUrnetworkScratchAllocSentPacketFrames(t *testing.T) {
+	funcs := []string{
+		"quic-go.(*framer).Append", "quic-go.(*framer).appendControlFrames",
+		"quic-go.(*packetPacker).composeNextPacket", "quic-go.(*packetPacker).maybeGetAppDataPacket",
+		"ackhandler.(*sentPacketHistory)", "ackhandler.(*sentPacketHandler).SentPacket",
+	}
+	requireNoScratchAllocBy(t, "stream", measureScratchAllocTestStream(t), funcs...)
+	requireNoScratchAllocBy(t, "datagram", measureScratchAllocTestDatagram(t), funcs...)
+}

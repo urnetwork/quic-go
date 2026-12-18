@@ -35,7 +35,10 @@ with:
     free lists that collections don't empty, the added
     `internal/utils/urnetwork_free_list.go`, in front of the pools of
     `buffer_pool.go`, `internal/wire/pool.go` and
-    `internal/ackhandler/packet.go`;
+    `internal/ackhandler/packet.go`; a sent packet's frame slices and the
+    sent packet history's array, in `packet_packer.go`,
+    `internal/ackhandler/packet.go`, `sent_packet_handler.go` and
+    `sent_packet_history.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -733,6 +736,24 @@ stood: the run loop's timers (see the run loop timer above), then:
   (`internal/ackhandler/packet.go`). What a process holds free is bounded by
   them while it uses no more; a burst beyond them goes to the pools, as
   before.
+- A sent packet's frame slices (`packet_packer.go`,
+  `internal/ackhandler/packet.go`, `sent_packet_handler.go`). The packer
+  composed each 0-RTT and 1-RTT packet's control frames, DATAGRAM and STREAM
+  frames in new slices, which the sent packet then held until it was
+  acknowledged or lost. It now composes them in two slices of its own
+  (`appDataFrames`, `appDataStreamFrames`), reused for each packet, and
+  `SentPacket` copies them into the sent packet's own slices, which a free
+  packet keeps, emptied, for its next use; slices are made with room for four
+  frames (`PacketFramesCap`), a new packet's included. The connection
+  registers a packet, so its frames are copied out, before it composes the
+  next; a coalesced packet holds one 0-RTT or 1-RTT packet at most.
+- The sent packet history's array (`sent_packet_history.go`). As its first
+  packets leave, the history moves the start of its slice forward in its
+  array, so the slice's capacity shrinks until an append grows a new array.
+  `appendPacket` moves the packets back to the array's start instead when they
+  fill at most half of it (`packetsArray`), and a history that empties starts
+  again at the array's start, so a history reuses one array while it holds no
+  more than half as many packets as the array.
 
 ### Tests
 
@@ -755,6 +776,15 @@ or by the functions it names, both endpoints counted:
 - `TestUrnetworkScratchAllocFreeLists`: nothing allocated under a
   `sync.Pool` after the collection before the counted messages (206-337
   bytes a stream message with the pools alone).
+
+- `TestUrnetworkScratchAllocSentPacketFrames`: nothing allocated by the
+  framer's `Append`, the packer's composition, `SentPacket` or the history
+  (258-321 bytes a stream message with new slices).
+
+`internal/ackhandler/urnetwork_sent_packet_history_test.go`: packets sent three
+at a time and acknowledged but for two are tracked as before, and the history
+allocates nothing for them once its array holds them (one allocation a step
+without `appendPacket`).
 
 `internal/utils/urnetwork_free_list_test.go`: the items put back are got again
 after two collections with none made; the list holds at most its count; a

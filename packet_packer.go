@@ -135,6 +135,13 @@ type packetPacker struct {
 	rand                rand.Rand
 
 	numNonAckElicitingAcks int
+
+	// urnetwork: the slices an 0-RTT or 1-RTT packet's frames are composed in
+	// (composeNextPacket), reused for each packet: the connection registers a
+	// packet, and the sent packet handler copies its frames out, before the
+	// next one is composed (URNETWORK.md, "A message's scratch")
+	appDataFrames       []ackhandler.Frame
+	appDataStreamFrames []ackhandler.StreamFrame
 }
 
 var _ packer = &packetPacker{}
@@ -168,6 +175,8 @@ func newPacketPacker(
 		acks:                acks,
 		rand:                *rand.New(rand.NewPCG(binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:]))),
 		pnManager:           packetNumberManager,
+		appDataFrames:       make([]ackhandler.Frame, 0, ackhandler.PacketFramesCap),
+		appDataStreamFrames: make([]ackhandler.StreamFrame, 0, ackhandler.PacketFramesCap),
 	}
 }
 
@@ -643,7 +652,12 @@ func (p *packetPacker) composeNextPacket(
 	hasData := p.framer.HasData()
 	hasRetransmission := p.retransmissionQueue.HasData(protocol.Encryption1RTT)
 
-	var pl payload
+	// urnetwork: composed in the packer's slices, which keep what they grew to
+	pl := payload{frames: p.appDataFrames[:0], streamFrames: p.appDataStreamFrames[:0]}
+	defer func() {
+		p.appDataFrames = pl.frames[:0]
+		p.appDataStreamFrames = pl.streamFrames[:0]
+	}()
 	if ackAllowed {
 		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, !hasRetransmission && !hasData); ack != nil {
 			ack.Truncate(maxPayloadSize, v)
