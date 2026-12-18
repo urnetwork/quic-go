@@ -149,3 +149,50 @@ func TestUrnetworkFreeListPrefill(t *testing.T) {
 	require.Equal(t, 8, l.Count())
 	require.Equal(t, 9, *made)
 }
+
+// A registered list's count follows the process's scale down to its floor
+// and back; a list that holds more than a lowered count keeps it until Gets
+// take it, and gives what is put back beyond the count to its pool.
+func TestUrnetworkFreeListFollowsTheScale(t *testing.T) {
+	t.Cleanup(func() {
+		SetFreeListScale(1)
+	})
+	l, _ := newFreeListTestList(64)
+	l.GrowAtLeast(12).Register("test items", 10)
+	require.Equal(t, 64, l.MaxCount())
+	for range 64 {
+		l.Put(&freeListTestItem{})
+	}
+	require.Equal(t, 64, l.Count())
+
+	SetFreeListScale(0.25)
+	require.Equal(t, 16, l.MaxCount())
+	// it keeps what it held, and takes nothing more
+	require.Equal(t, 64, l.Count())
+	l.Put(&freeListTestItem{})
+	require.Equal(t, 64, l.Count())
+	for range 60 {
+		l.Get()
+	}
+	require.Equal(t, 4, l.Count())
+	for range 20 {
+		l.Put(&freeListTestItem{})
+	}
+	require.Equal(t, 16, l.Count())
+
+	// the floor: its least growth
+	SetFreeListScale(0.01)
+	require.Equal(t, 12, l.MaxCount())
+
+	SetFreeListScale(1)
+	require.Equal(t, 64, l.MaxCount())
+	var found bool
+	for _, stat := range FreeListStats() {
+		if stat.Name == "test items" {
+			found = true
+			require.Equal(t, 16, stat.Count)
+			require.Equal(t, int64(160), stat.ByteCount)
+		}
+	}
+	require.True(t, found)
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/urnetwork/quic-go/internal/ackhandler"
 	"github.com/urnetwork/quic-go/internal/protocol"
@@ -216,10 +217,10 @@ const (
 var (
 	datagramBufferFreeList = utils.NewFreeList(datagramBufferFreeListCount, func() *datagramBuffer {
 		return new(datagramBuffer)
-	})
+	}).Register("DATAGRAM buffers", len(datagramBuffer{}))
 	datagramFrameFreeList = utils.NewFreeList(datagramFrameFreeListCount, func() *wire.DatagramFrame {
 		return &wire.DatagramFrame{}
-	})
+	}).Register("DATAGRAM frames", int(unsafe.Sizeof(wire.DatagramFrame{})))
 )
 
 // A buffer of n bytes for a DATAGRAM payload, free when one holds n.

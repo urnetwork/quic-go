@@ -1,6 +1,8 @@
 package quic
 
 import (
+	"unsafe"
+
 	"github.com/urnetwork/quic-go/internal/protocol"
 	"github.com/urnetwork/quic-go/internal/utils"
 )
@@ -84,10 +86,16 @@ const (
 var (
 	bufferFreeList = utils.NewFreeList(bufferFreeListCount, func() *packetBuffer {
 		return &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
-	}).GrowAtLeast(bufferFreeListGrowth)
+	}).GrowAtLeast(bufferFreeListGrowth).Register(
+		"packet buffers",
+		protocol.MaxPacketBufferSize+int(unsafe.Sizeof(packetBuffer{})),
+	)
 	largeBufferFreeList = utils.NewFreeList(largeBufferFreeListCount, func() *packetBuffer {
 		return &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
-	}).GrowAtLeast(largeBufferFreeListGrowth)
+	}).GrowAtLeast(largeBufferFreeListGrowth).Register(
+		"large packet buffers",
+		protocol.MaxLargePacketBufferSize+int(unsafe.Sizeof(packetBuffer{})),
+	)
 )
 
 func getPacketBuffer() *packetBuffer {

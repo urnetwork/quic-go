@@ -50,6 +50,10 @@ with:
     a socket read and written with no address allocated, the added
     `urnetwork_batch_reader.go`, `urnetwork_batch_reader_linux.go` and
     `urnetwork_batch_reader_other.go`, in `sys_conn_oob.go`;
+    free list counts sized from the process's memory budget, the added
+    `urnetwork_free_list_scale.go` (`SetFreeListScale`, `FreeListHeld`,
+    `FreeListStats`), in `internal/utils/urnetwork_free_list.go` and each
+    list's `Register`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -747,6 +751,25 @@ stood: the run loop's timers (see the run loop timer above), then:
   (`internal/ackhandler/packet.go`). What a process holds free is bounded by
   them while it uses no more; a burst beyond them goes to the pools, as
   before.
+- Free list counts sized from the memory budget (`urnetwork_free_list_scale.go`,
+  `internal/utils/urnetwork_free_list.go`). The owner's rule is that every
+  scratch allocation is bounded and counted, sized from the memory budget, the
+  same rule on every platform. Each list registers its name and the bytes an
+  item holds (`Register`); `SetFreeListScale(scale)` sets every registered
+  list's count to its own times the scale, rounded, and no fewer than its
+  floor: four items, its least growth or what it prefilled, whichever is
+  most, so a connection's steady working set still fits. A scale outside
+  (0, 1] is 1, the counts above, which a process that never calls it keeps.
+  A list's count is atomic: one lowered holds what it held until Gets take
+  it, a `Put` beyond it goes to the list's `sync.Pool`, and nothing waits; a
+  `Put` takes a place within the count before a shard's room, so a list never
+  holds more than its count. `FreeListHeld` returns the items and bytes the
+  lists hold, allocating nothing, and `FreeListStats` each list's. connect
+  calls `SetFreeListScale` from `SetMemoryBudget` with its memory target's
+  scale (the target over 64 MiB, at most 1): a 32-MiB iPhone tunnel holds 32
+  packet buffers, 10 large ones (their floor), 32 STREAM frames, 128 sent
+  packets, 32 DATAGRAM buffers and frames and 32 of each window update frame
+  at most.
 - A sent packet's frame slices (`packet_packer.go`,
   `internal/ackhandler/packet.go`, `sent_packet_handler.go`). The packer
   composed each 0-RTT and 1-RTT packet's control frames, DATAGRAM and STREAM
@@ -896,8 +919,14 @@ at a time and acknowledged but for two are tracked as before, and the history
 allocates nothing for them once its array holds them (one allocation a step
 without `appendPacket`).
 
+`urnetwork_free_list_scale_test.go`: at a scale of half every list's count
+is half its own or its floor, 100 packet buffers given back leave the list
+holding 32, `FreeListHeld` sums what `FreeListStats` counts, and at 1, or a
+scale out of range, the lists' own counts are back.
+
 `internal/utils/urnetwork_free_list_test.go`: the items put back are got again
 after two collections with none made; the list holds at most its count; a
 miss makes as many again into the list, or its least growth, up to its
 count; eight goroutines getting and putting at once leave a consistent
-count.
+count; a registered list's count follows the scale down to its floor and
+back, keeping what it held past a lowered count until Gets take it.

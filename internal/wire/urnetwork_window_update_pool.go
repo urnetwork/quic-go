@@ -1,6 +1,8 @@
 package wire
 
 import (
+	"unsafe"
+
 	"github.com/urnetwork/quic-go/internal/protocol"
 	"github.com/urnetwork/quic-go/internal/utils"
 )
@@ -22,10 +24,10 @@ const (
 var (
 	maxDataFrameFreeList = utils.NewFreeList(windowUpdateFrameFreeListCount, func() *MaxDataFrame {
 		return &MaxDataFrame{}
-	}).Prefill(windowUpdateFrameFreeListPrefill)
+	}).Prefill(windowUpdateFrameFreeListPrefill).Register("MAX_DATA frames", int(unsafe.Sizeof(MaxDataFrame{})))
 	maxStreamDataFrameFreeList = utils.NewFreeList(windowUpdateFrameFreeListCount, func() *MaxStreamDataFrame {
 		return &MaxStreamDataFrame{}
-	}).Prefill(windowUpdateFrameFreeListPrefill)
+	}).Prefill(windowUpdateFrameFreeListPrefill).Register("MAX_STREAM_DATA frames", int(unsafe.Sizeof(MaxStreamDataFrame{})))
 )
 
 // GetMaxDataFrame returns a free MAX_DATA frame for maximumData.

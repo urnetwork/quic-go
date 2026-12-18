@@ -1,6 +1,8 @@
 package ackhandler
 
 import (
+	"unsafe"
+
 	"github.com/urnetwork/quic-go/internal/monotime"
 	"github.com/urnetwork/quic-go/internal/protocol"
 	"github.com/urnetwork/quic-go/internal/utils"
@@ -51,7 +53,10 @@ var packetPool = utils.NewFreeList(packetFreeListCount, func() *packet {
 		StreamFrames: make([]StreamFrame, 0, PacketFramesCap),
 		Frames:       make([]Frame, 0, PacketFramesCap),
 	}
-})
+}).Register(
+	"sent packets",
+	int(unsafe.Sizeof(packet{})+PacketFramesCap*(unsafe.Sizeof(Frame{})+unsafe.Sizeof(StreamFrame{}))),
+)
 
 func getPacket() *packet {
 	p := packetPool.Get()

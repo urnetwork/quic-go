@@ -1,6 +1,8 @@
 package wire
 
 import (
+	"unsafe"
+
 	"github.com/urnetwork/quic-go/internal/protocol"
 	"github.com/urnetwork/quic-go/internal/utils"
 )
@@ -16,7 +18,7 @@ var pool = utils.NewFreeList(streamFrameFreeListCount, func() *StreamFrame {
 		Data:     make([]byte, 0, protocol.MaxPacketBufferSize),
 		fromPool: true,
 	}
-})
+}).Register("STREAM frames", protocol.MaxPacketBufferSize+int(unsafe.Sizeof(StreamFrame{})))
 
 func GetStreamFrame() *StreamFrame {
 	f := pool.Get()
