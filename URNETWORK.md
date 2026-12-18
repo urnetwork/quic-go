@@ -23,6 +23,11 @@ with:
   - a census of timer changes, the added `urnetwork_timer_census.go`, with
     its counts in `receive_stream.go`, `send_stream.go`, `connection.go` and
     `http3/server_conn.go`;
+  - a send flight hook, the added `urnetwork_send_flight_hook.go` and
+    `internal/ackhandler/urnetwork_send_flight_hook.go`, with its calls in
+    `connection.go`, `connection_logging.go`, `mtu_discoverer.go` and
+    `internal/ackhandler/sent_packet_handler.go`, and its config field in
+    `interface.go`, `config.go` and `config_test.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -42,6 +47,7 @@ The tests of the changes are the added `urnetwork_conn_timer_test.go`,
 `urnetwork_conn_group_linux_test.go`, `urnetwork_queue_limits_test.go`,
 `urnetwork_handshake_trace_test.go`,
 `urnetwork_canceled_dial_close_test.go`, `urnetwork_timer_census_test.go`,
+`urnetwork_send_flight_hook_test.go`,
 `http3/urnetwork_graceful_goaway_test.go`,
 `http3/urnetwork_read_header_timeout_test.go` and
 `http3/urnetwork_timer_census_test.go`; `go test -run
@@ -539,3 +545,97 @@ Each fails when its count is taken out, and the stop tests fail when a stop is
 counted whether or not the timer was pending. The upstream suite passes with
 this change: `go test -short .` here ran 768 tests (three of them Linux-only
 GSO tests, skipped on darwin), and `go test -short ./http3/` 301.
+
+## A send flight hook
+
+connect's send flight (`installQuicSendFlightWithLimits`) retains the STREAM
+and DATAGRAM data a connection of a phone's carrier sends until it is
+acknowledged or lost, and charges it to the carrier's budget. It must hear
+each 1-RTT packet sent with its frames, each ACK and STOP_SENDING received,
+each packet lost, the probe timeouts and what loss recovery does with them,
+for the connection's whole life. It heard them from the connection's qlog
+events, and quic-go builds each event of a traced connection before a
+recorder sees it: about 3.2 KiB a stream message round trip on the iOS window
+carrier, for as long as the connection lived (2026-12-17).
+
+`SendFlightHook`, in the added `urnetwork_send_flight_hook.go`, hears the same
+as plain values. `Config.SendFlightHook` makes one for each connection, called
+as `Config.Tracer` is, with the same arguments, and `Conn.SendFlightHook`
+returns it. The hook is called where qlog records the events it mirrors, right
+after the qlog call when the connection has a recorder too, in the same
+order, whether or not it has one:
+
+| Call | qlog event | Where |
+|---|---|---|
+| `SentPacket` | `packet_sent` of a 1-RTT packet, every frame by kind: STREAM (stream, offset, length, fin), DATAGRAM (length), RESET_STREAM (stream, reliable size), ACK, CONNECTION_CLOSE, PING, STOP_SENDING, other | `connection_logging.go`, before loss recovery registers the packet |
+| `ReceivedPacket` | `packet_received` of a 1-RTT packet, its ACK (ranges) and STOP_SENDING (stream) frames in order | `connection.go`, `handleFrames`, once the frames are handled |
+| `LostPacket` | `packet_lost` of a 1-RTT packet | `sent_packet_handler.go`, `detectLostPackets` |
+| `LossTimerUpdated` | `loss_timer_updated`: set, cancelled or expired, and whether the 1-RTT probe timeout expired | `sent_packet_handler.go` |
+| `PTOCountUpdated` | `pto_count_updated` | `sent_packet_handler.go` |
+| `MetricsUpdated` | `metrics_updated`, with `packets_in_flight` when it changed and 0 when not | `sent_packet_handler.go`, `qlogMetricsUpdated` |
+| `MTUUpdated` | `mtu_updated` | `mtu_discoverer.go` |
+| `Closed` | `connection_closed`, unless the connection is recreated | `connection.go`, `handleCloseError` |
+
+So a flight fed by the hook and one fed by qlog hear the same at the same
+points, and release the same retained data (connect
+`TestQuicSendFlightHookReleasesWhatTheQlogPathReleases`). The send flight
+reads nothing of the Initial and Handshake packet number spaces: a 1-RTT probe
+timeout, where its tracking of probes starts, needs a confirmed handshake.
+
+The change:
+
+- `urnetwork_send_flight_hook.go`: the hook, its packet and frame types,
+  `Conn.SendFlightHook`, and the connection's side: the factory call
+  (`initSendFlightHook`, from both constructors once the sent packet handler is
+  built), the sent packet's frames, and the received packet's ACK and
+  STOP_SENDING frames, which `handleFrames` collects as it parses them (an
+  ACK's ranges copied, as the frame parser reuses its ACK frame). The packet
+  and frames of a call are the connection's, reused, so a call allocates
+  nothing once they have grown to a packet's frames. Sending and receiving
+  keep their own.
+- `internal/ackhandler/urnetwork_send_flight_hook.go`: the loss recovery
+  calls, an interface the public hook's method set includes, and
+  `SetSendFlightHook`. `sent_packet_handler.go` makes each call right after
+  the qlog record of its event, as a block of its own, and computes the
+  metrics when it has a recorder or a hook (`lastMetrics` is shared, so a
+  hook hears what qlog records with or without a recorder). The probe
+  timeout's two events (`OnLossDetectionTimeout`) and a Retry's
+  (`ResetForRetry`), recorded in one block, are split so each hook call
+  follows its event.
+- `connection.go`: the hook state embedded in `Conn`, the factory calls, the
+  MTU discoverer's hook, the received packet's number and size, the
+  collection in `handleFrames`, which keeps parsing a packet whose handling
+  failed when the hook hears it, as it does for qlog, and `Closed`;
+  `connection_logging.go`: `SentPacket`; `mtu_discoverer.go`: `MTUUpdated`.
+- `Config.SendFlightHook` (`interface.go`), copied by `populateConfig`.
+
+The hook doesn't stop with a handshake-only trace (`HandshakeOnlyTrace`),
+which drops only the connection's recorders. Nothing changes for a
+connection without a hook. DATAGRAM frames carry no id: a hook matches a sent
+DATAGRAM frame to what it queued by order and length, as quic-go's DATAGRAM
+queue is first in, first out.
+
+### Tests
+
+`urnetwork_send_flight_hook_test.go`, run with `go test -run '^TestUrnetwork' .`,
+and `internal/ackhandler/urnetwork_send_flight_hook_test.go`:
+
+- over a simulated network in a synctest bubble whose router drops two data
+  packets and then blackholes the client for two seconds, each connection's
+  hook, the client's and the server's, hears each event of the kinds it
+  mirrors that the connection's qlog trace records, the same, right after it:
+  STREAM, DATAGRAM, RESET_STREAM and STOP_SENDING frames, ACK ranges, losses,
+  probe timeouts with their counts, the packets in flight and the close;
+- a handshake-only trace stops with the handshake and the hook hears the
+  established connection and its close;
+- the factory is called once a connection with the arguments its tracer
+  gets, the connection returns its hook, and a connection without one works;
+- telling the hook of a sent packet, and collecting and telling it of a
+  received one, allocates nothing;
+- a sent packet handler makes each loss recovery call right after its qlog
+  record through reordering and time threshold losses, the loss timer, two
+  probe timeouts with their probes, their ACK and a path migration, and makes
+  the same calls with no recorder; with a hook and no recorder it allocates
+  what it does with neither.
+
+The upstream suite passes with this change: `go test -short ./internal/ackhandler/ . ./http3/`.

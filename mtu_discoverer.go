@@ -105,6 +105,8 @@ type mtuFinder struct {
 	generation uint8
 
 	qlogger qlogwriter.Recorder
+	// urnetwork: told of each MTU it records (SendFlightHook)
+	sendFlightHook SendFlightHook
 }
 
 var _ mtuDiscoverer = &mtuFinder{}
@@ -229,6 +231,9 @@ func (h *mtuFinderAckHandler) OnAcked(wire.Frame) {
 			Value: int(size),
 			Done:  h.done(),
 		})
+	}
+	if h.sendFlightHook != nil {
+		h.sendFlightHook.MTUUpdated(int(size))
 	}
 }
 

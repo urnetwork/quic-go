@@ -163,6 +163,9 @@ func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPack
 			ECN:                     toQlogECN(ecn),
 		})
 	}
+	if c.sendFlightHook != nil {
+		c.sendFlightSent(p, size) // urnetwork
+	}
 }
 
 func (c *Conn) logCoalescedPacket(packet *coalescedPacket, ecn protocol.ECN) {

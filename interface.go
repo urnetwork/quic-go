@@ -196,6 +196,11 @@ type Config struct {
 	MaxDatagramReceiveQueueLen int
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
+	// SendFlightHook makes each connection's SendFlightHook, which follows
+	// the frames it sends through their acknowledgement or loss without
+	// building qlog events. It is called as Tracer is, with the same
+	// arguments; a nil hook follows nothing (URNETWORK.md).
+	SendFlightHook func(ctx context.Context, isClient bool, connID ConnectionID) SendFlightHook
 }
 
 // ClientInfo contains information about an incoming connection attempt.

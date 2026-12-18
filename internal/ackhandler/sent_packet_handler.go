@@ -111,6 +111,10 @@ type sentPacketHandler struct {
 	qlogger     qlogwriter.Recorder
 	lastMetrics qlog.MetricsUpdated
 	logger      utils.Logger
+
+	// urnetwork: told of what the send flight reads, as qlog records it,
+	// building no event (SetSendFlightHook)
+	sendFlightHook SendFlightHook
 }
 
 var _ SentPacketHandler = &sentPacketHandler{}
@@ -215,6 +219,9 @@ func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now m
 	if h.qlogger != nil && h.ptoCount != 0 {
 		h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: 0})
 	}
+	if h.sendFlightHook != nil && h.ptoCount != 0 {
+		h.sendFlightHook.PTOCountUpdated(0)
+	}
 	h.ptoCount = 0
 	h.numProbesToSend = 0
 	h.ptoMode = SendNone
@@ -310,7 +317,7 @@ func (h *sentPacketHandler) SentPacket(
 		}
 		return
 	}
-	if h.qlogger != nil {
+	if h.qlogger != nil || h.sendFlightHook != nil {
 		h.qlogMetricsUpdated()
 	}
 	h.setLossDetectionTimer(t)
@@ -358,7 +365,12 @@ func (h *sentPacketHandler) qlogMetricsUpdated() {
 		updated = true
 	}
 	if updated {
-		h.qlogger.RecordEvent(metricsUpdatedEvent)
+		if h.qlogger != nil {
+			h.qlogger.RecordEvent(metricsUpdatedEvent)
+		}
+		if h.sendFlightHook != nil {
+			h.sendFlightHook.MetricsUpdated(metricsUpdatedEvent.PacketsInFlight)
+		}
 	}
 }
 
@@ -470,11 +482,14 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		if h.qlogger != nil && h.ptoCount != 0 {
 			h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: 0})
 		}
+		if h.sendFlightHook != nil && h.ptoCount != 0 {
+			h.sendFlightHook.PTOCountUpdated(0)
+		}
 		h.ptoCount = 0
 	}
 	h.numProbesToSend = 0
 
-	if h.qlogger != nil {
+	if h.qlogger != nil || h.sendFlightHook != nil {
 		h.qlogMetricsUpdated()
 	}
 
@@ -706,6 +721,9 @@ func (h *sentPacketHandler) setLossDetectionTimer(now monotime.Time) {
 				Type: qlog.LossTimerUpdateTypeCancelled,
 			})
 		}
+		if h.sendFlightHook != nil {
+			h.sendFlightHook.LossTimerUpdated(false)
+		}
 	}
 
 	if h.qlogger != nil && hasAlarm && newAlarm != oldAlarm {
@@ -715,6 +733,9 @@ func (h *sentPacketHandler) setLossDetectionTimer(now monotime.Time) {
 			EncLevel:  newAlarm.EncryptionLevel,
 			Time:      newAlarm.Time.ToTime(),
 		})
+	}
+	if h.sendFlightHook != nil && hasAlarm && newAlarm != oldAlarm {
+		h.sendFlightHook.LossTimerUpdated(false)
 	}
 }
 
@@ -819,6 +840,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 						Trigger: qlog.PacketLossTimeThreshold,
 					})
 				}
+				if h.sendFlightHook != nil && p.EncryptionLevel == protocol.Encryption1RTT {
+					h.sendFlightHook.LostPacket(int64(pn))
+				}
 			}
 		} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= packetThreshold {
 			packetLost = true
@@ -834,6 +858,9 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 						},
 						Trigger: qlog.PacketLossReorderingThreshold,
 					})
+				}
+				if h.sendFlightHook != nil && p.EncryptionLevel == protocol.Encryption1RTT {
+					h.sendFlightHook.LostPacket(int64(pn))
 				}
 			}
 		} else if pnSpace.lossTime.IsZero() {
@@ -883,6 +910,9 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 				EncLevel:  encLevel,
 			})
 		}
+		if h.sendFlightHook != nil {
+			h.sendFlightHook.LossTimerUpdated(false)
+		}
 		// Early retransmit or time loss detection
 		h.detectLostPackets(now, encLevel)
 		return nil
@@ -924,7 +954,15 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 			TimerType: qlog.TimerTypePTO,
 			EncLevel:  encLevel,
 		})
+	}
+	if h.sendFlightHook != nil {
+		h.sendFlightHook.LossTimerUpdated(encLevel == protocol.Encryption1RTT)
+	}
+	if h.qlogger != nil {
 		h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: h.ptoCount})
+	}
+	if h.sendFlightHook != nil {
+		h.sendFlightHook.PTOCountUpdated(h.ptoCount)
 	}
 	h.numProbesToSend += 2
 	//nolint:exhaustive // We never arm a PTO timer for 0-RTT packets.
@@ -1098,7 +1136,7 @@ func (h *sentPacketHandler) ResetForRetry(now monotime.Time) {
 		if h.logger.Debug() {
 			h.logger.Debugf("\tupdated RTT: %s (σ: %s)", h.rttStats.SmoothedRTT(), h.rttStats.MeanDeviation())
 		}
-		if h.qlogger != nil {
+		if h.qlogger != nil || h.sendFlightHook != nil {
 			h.qlogMetricsUpdated()
 		}
 	}
@@ -1108,11 +1146,17 @@ func (h *sentPacketHandler) ResetForRetry(now monotime.Time) {
 	h.alarm = alarmTimer{}
 	if h.qlogger != nil {
 		h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: 0})
-		if !oldAlarm.Time.IsZero() {
-			h.qlogger.RecordEvent(qlog.LossTimerUpdated{
-				Type: qlog.LossTimerUpdateTypeCancelled,
-			})
-		}
+	}
+	if h.sendFlightHook != nil {
+		h.sendFlightHook.PTOCountUpdated(0)
+	}
+	if h.qlogger != nil && !oldAlarm.Time.IsZero() {
+		h.qlogger.RecordEvent(qlog.LossTimerUpdated{
+			Type: qlog.LossTimerUpdateTypeCancelled,
+		})
+	}
+	if h.sendFlightHook != nil && !oldAlarm.Time.IsZero() {
+		h.sendFlightHook.LossTimerUpdated(false)
 	}
 	h.ptoCount = 0
 }

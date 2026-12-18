@@ -230,6 +230,10 @@ type Conn struct {
 	qlogTrace qlogwriter.Trace
 	qlogger   qlogwriter.Recorder
 	logger    utils.Logger
+
+	// urnetwork: the send flight hook and the scratch of its calls
+	// (urnetwork_send_flight_hook.go)
+	sendFlightHookState
 }
 
 var _ streamSender = &Conn{}
@@ -325,6 +329,12 @@ var newConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	// urnetwork: with the connection ID the server's Config.Tracer gets
+	if origDestConnID.Len() > 0 {
+		s.initSendFlightHook(ctx, origDestConnID)
+	} else {
+		s.initSendFlightHook(ctx, clientDestConnID)
+	}
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
 	statelessResetToken := statelessResetter.GetStatelessResetToken(srcConnID)
 	params := &wire.TransportParameters{
@@ -454,6 +464,7 @@ var newClientConnection = func(
 		s.qlogger,
 		s.logger,
 	)
+	s.initSendFlightHook(ctx, destConnID) // urnetwork
 	s.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(protocol.ByteCount(s.config.InitialPacketSize))))
 	oneRTTStream := newCryptoStream()
 	params := &wire.TransportParameters{
@@ -1283,6 +1294,7 @@ func (c *Conn) handleShortHeaderPacket(
 			})
 		}
 	}
+	c.sendFlightReceivedHeader(pn, p.Size()) // urnetwork
 	isNonProbing, pathChallenge, err := c.handleUnpackedShortHeaderPacket(destConnID, pn, data, p.ecn, p.rcvTime, log)
 	if err != nil {
 		return false, err
@@ -1811,6 +1823,10 @@ func (c *Conn) handleFrames(
 	if log != nil {
 		frames = make([]qlog.Frame, 0, 4)
 	}
+	// urnetwork: the send flight hook hears a 1-RTT packet's ACK and
+	// STOP_SENDING frames where qlog records the packet, and like qlog keeps
+	// parsing a packet whose handling failed
+	sendFlight := c.sendFlightReceiving(encLevel)
 	handshakeWasComplete := c.handshakeComplete
 	var handleErr error
 	var skipHandling bool
@@ -1861,6 +1877,9 @@ func (c *Conn) handleFrames(
 			if log != nil {
 				frames = append(frames, toQlogFrame(ackFrame))
 			}
+			if sendFlight {
+				c.sendFlightReceivedFrame(ackFrame)
+			}
 			// an error occurred handling a previous frame, don't handle the current frame
 			if skipHandling {
 				continue
@@ -1893,6 +1912,9 @@ func (c *Conn) handleFrames(
 			if log != nil {
 				frames = append(frames, toQlogFrame(frame))
 			}
+			if sendFlight {
+				c.sendFlightReceivedFrame(frame)
+			}
 			// an error occurred handling a previous frame, don't handle the current frame
 			if skipHandling {
 				continue
@@ -1907,7 +1929,7 @@ func (c *Conn) handleFrames(
 		if handleErr != nil {
 			// if we're logging, we need to keep parsing (but not handling) all frames
 			skipHandling = true
-			if log == nil {
+			if log == nil && !sendFlight {
 				return false, false, nil, handleErr
 			}
 		}
@@ -1915,9 +1937,12 @@ func (c *Conn) handleFrames(
 
 	if log != nil {
 		log(frames)
-		if handleErr != nil {
-			return false, false, nil, handleErr
-		}
+	}
+	if sendFlight {
+		c.sendFlightReceivedPacket()
+	}
+	if handleErr != nil {
+		return false, false, nil, handleErr
 	}
 
 	// Handle completion of the handshake after processing all the frames.
@@ -2316,6 +2341,9 @@ func (c *Conn) handleCloseError(closeErr *closeError) {
 			Reason:           reason,
 		})
 	}
+	if c.sendFlightHook != nil && !errors.As(e, &recreateErr) {
+		c.sendFlightHook.Closed()
+	}
 
 	// If this is a remote close we're done here
 	if isRemoteClose {
@@ -2478,12 +2506,14 @@ func (c *Conn) applyTransportParameters() {
 	if params.MaxUDPPayloadSize > 0 && params.MaxUDPPayloadSize < maxPacketSize {
 		maxPacketSize = params.MaxUDPPayloadSize
 	}
-	c.mtuDiscoverer = newMTUDiscoverer(
+	discoverer := newMTUDiscoverer(
 		c.rttStats,
 		protocol.ByteCount(c.config.InitialPacketSize),
 		maxPacketSize,
 		c.qlogger,
 	)
+	discoverer.sendFlightHook = c.sendFlightHook // urnetwork
+	c.mtuDiscoverer = discoverer
 }
 
 func (c *Conn) triggerSending(now monotime.Time) error {
