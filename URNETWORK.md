@@ -29,6 +29,8 @@ with:
     `connection.go`, `connection_logging.go`, `mtu_discoverer.go` and
     `internal/ackhandler/sent_packet_handler.go`, and its config field in
     `interface.go`, `config.go` and `config_test.go`;
+  - a message's scratch: the deadline timer of a stream, in
+    `send_stream.go` and `receive_stream.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -525,8 +527,10 @@ The change:
 - A stream's Read, Peek and Write (`receive_stream.go`, `send_stream.go`)
   count each Reset of the call's deadline timer, with the time then left to
   the deadline, and the timer's stop as the call returns when it is still
-  pending. The timer the call's first wait creates is an insert, and isn't
-  counted. Every Reset is counted as a possible modification, though one after
+  pending. The stream keeps its timer for its later calls (see a message's
+  scratch below): the timer its first wait ever creates is an insert, and
+  isn't counted, and a later call's first wait Resets it, counted. Every Reset
+  is counted as a possible modification, though one after
   a wait that never blocked, because a wake was already queued (such as the
   wake `SetReadDeadline` leaves), finds the timer in no heap and is an insert;
   the census can't tell the two apart.
@@ -672,3 +676,42 @@ and `internal/ackhandler/urnetwork_send_flight_hook_test.go`:
   what it does with neither.
 
 The upstream suite passes with this change: `go test -short ./internal/ackhandler/ . ./http3/`.
+
+## A message's scratch
+
+connect's scratch memory bounds (`memory_bound_scratch_transport_test.go`)
+require a message round trip on a live h3 carrier, a stream message or a
+DATAGRAM each way, to allocate nothing: it is charged to no ledger, and on a
+phone what an operation allocates and drops counts toward the footprint until
+the collector runs. On 2026-12-18 a stream message round trip allocated
+2.4-2.6 KiB on the iOS window carrier and a DATAGRAM round trip 2.9-3.2 KiB,
+most of it in quic-go. These changes take quic-go's share out, each as it
+stood: the run loop's timers (see the run loop timer above), then:
+
+- The deadline timer of a stream (`send_stream.go`, `receive_stream.go`). A
+  Write, Read or Peek that waits under a deadline made a timer for the call,
+  and deferred its stop in a closure inside its loop, which the runtime
+  allocates. The stream now keeps the timer it makes at its first wait
+  (`SendStream.deadlineTimer`, `ReceiveStream.deadlineTimer`, Read and Peek
+  never being concurrent) and Resets it at a later call's first wait; a call
+  stops it as it returns when it armed it, in one deferred closure at the
+  top of the call. Each wait fires at the deadline it did. A later call's first
+  wait Resets a timer that its last call stopped, which may still be in its
+  P's heap until its time, where upstream inserted a new one; the deadlines
+  connect sets are seconds out, and the census counts each such Reset.
+
+### Tests
+
+`urnetwork_scratch_alloc_test.go`, run with `go test -run
+'^TestUrnetworkScratchAlloc' .` at the repository root: an established client
+and server on a simulated network in a synctest bubble exchange 64 stream
+messages of 4 KiB, each written and read whole under a deadline, and 64
+DATAGRAMs of 500 bytes, each way, after 32 to warm up, with every allocation
+sampled (`runtime.MemProfileRate` 1); each test reads the bytes allocated under
+or by the functions it names, both endpoints counted:
+
+- `TestUrnetworkScratchAllocConnTimer`: nothing under `resetTimer` (1,038
+  bytes a stream message with a new timer for each deadline);
+- `TestUrnetworkScratchAllocStreamDeadlineTimer`: nothing allocated by a
+  stream's Write, Read or Peek themselves (1,130 bytes a stream message with a
+  timer for each call).

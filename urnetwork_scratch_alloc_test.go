@@ -46,29 +46,55 @@ type scratchAllocTestProfile struct {
 	records []runtime.MemProfileRecord
 }
 
-// The bytes the stacks allocated under any function named in funcs (a frame's
-// function name containing it), and a report of every stack's leaf frames
-// for a failure's message.
-func (self scratchAllocTestProfile) under(funcs ...string) (int64, string) {
+// The runtime's own allocations a measure can't attribute to the code that
+// calls into it: a sudog for a goroutine that blocks, when its P's cache and
+// the central one are empty.
+var scratchAllocTestRuntimeFuncs = []string{"runtime.acquireSudog"}
+
+// The standard library packages whose frames an allocation is attributed past,
+// to the code that called them.
+var scratchAllocTestStdPrefixes = []string{"runtime.", "internal/", "time.", "sync."}
+
+// The bytes allocated under any function named in funcs (a frame's function
+// name containing it), but for the runtime's own
+// (scratchAllocTestRuntimeFuncs), and a report of the stacks for a failure's
+// message. With direct, only the stacks whose first frame past the standard
+// library (scratchAllocTestStdPrefixes) is one of funcs count: what the
+// function allocates itself, through the runtime, time or sync, and not what
+// the functions it calls allocate.
+func (self scratchAllocTestProfile) under(direct bool, funcs ...string) (int64, string) {
 	var total int64
 	var report []string
 	for _, record := range self.records {
 		frames := runtime.CallersFrames(record.Stack())
 		var names []string
 		matched := false
+		runtimeOwn := false
+		attributed := false
 		for {
 			frame, more := frames.Next()
 			names = append(names, frame.Function)
-			for _, f := range funcs {
-				if strings.Contains(frame.Function, f) {
-					matched = true
+			if slices.Contains(scratchAllocTestRuntimeFuncs, frame.Function) {
+				runtimeOwn = true
+			}
+			std := slices.ContainsFunc(scratchAllocTestStdPrefixes, func(prefix string) bool {
+				return strings.HasPrefix(frame.Function, prefix)
+			})
+			if !direct || !attributed && !std {
+				for _, f := range funcs {
+					if strings.Contains(frame.Function, f) {
+						matched = true
+					}
 				}
+			}
+			if !std {
+				attributed = true
 			}
 			if !more {
 				break
 			}
 		}
-		if !matched {
+		if !matched || runtimeOwn {
 			continue
 		}
 		total += record.AllocBytes
@@ -295,9 +321,19 @@ func measureScratchAllocTestDatagram(t *testing.T) scratchAllocTestProfile {
 // Fails unless the profile's bytes under funcs are zero.
 func requireNoScratchAllocUnder(t *testing.T, what string, profile scratchAllocTestProfile, funcs ...string) {
 	t.Helper()
-	byteCount, report := profile.under(funcs...)
+	byteCount, report := profile.under(false, funcs...)
 	if byteCount != 0 {
 		t.Fatalf("%s: %d messages allocated %d bytes (%.0f a message) under %v:\n%s",
+			what, scratchAllocTestCount, byteCount, float64(byteCount)/scratchAllocTestCount, funcs, report)
+	}
+}
+
+// Fails unless the profile's bytes that funcs allocate themselves are zero.
+func requireNoScratchAllocBy(t *testing.T, what string, profile scratchAllocTestProfile, funcs ...string) {
+	t.Helper()
+	byteCount, report := profile.under(true, funcs...)
+	if byteCount != 0 {
+		t.Fatalf("%s: %d messages allocated %d bytes (%.0f a message) in %v:\n%s",
 			what, scratchAllocTestCount, byteCount, float64(byteCount)/scratchAllocTestCount, funcs, report)
 	}
 }
@@ -308,4 +344,12 @@ func requireNoScratchAllocUnder(t *testing.T, what string, profile scratchAllocT
 func TestUrnetworkScratchAllocConnTimer(t *testing.T) {
 	requireNoScratchAllocUnder(t, "stream", measureScratchAllocTestStream(t), "quic-go.(*Conn).resetTimer")
 	requireNoScratchAllocUnder(t, "datagram", measureScratchAllocTestDatagram(t), "quic-go.(*Conn).resetTimer")
+}
+
+// A stream's Read, Peek and Write that wait under a deadline arm the stream's
+// timer, kept for its later calls, and allocate nothing for it. Upstream made a
+// timer for each call that waited, and deferred its stop in a closure.
+func TestUrnetworkScratchAllocStreamDeadlineTimer(t *testing.T) {
+	requireNoScratchAllocBy(t, "stream", measureScratchAllocTestStream(t),
+		"quic-go.(*SendStream).write", "quic-go.(*ReceiveStream).readImpl", "quic-go.(*ReceiveStream).peekImpl")
 }

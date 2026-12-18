@@ -48,6 +48,10 @@ type ReceiveStream struct {
 	readChan chan struct{}
 	readOnce chan struct{} // cap: 1, to protect against concurrent use of Read
 	deadline monotime.Time
+	// urnetwork: the timer of a Read or Peek that waits under the deadline,
+	// kept for the stream's later calls (URNETWORK.md, "A message's scratch").
+	// Read and Peek are never concurrent (readOnce).
+	deadlineTimer *time.Timer
 
 	flowController *streamFlowController
 }
@@ -169,7 +173,14 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 	}
 
 	var bytesRead int
-	var deadlineTimer *time.Timer
+	deadlineTimerArmed := false
+	// urnetwork: the stop of the stream's deadline timer, pending as the call
+	// returns, is counted for the timer census (URNETWORK.md)
+	defer func() {
+		if deadlineTimerArmed {
+			stopCensusTimer(s.deadlineTimer, TimerCensusSiteStreamReadTimer)
+		}
+	}()
 	for bytesRead < len(p) {
 		if s.currentFrame == nil || s.readPosInFrame >= len(s.currentFrame) {
 			s.dequeueNextFrame()
@@ -201,19 +212,17 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			if deadline.IsZero() {
 				<-s.readChan
 			} else {
-				if deadlineTimer == nil {
-					deadlineTimer = time.NewTimer(monotime.Until(deadline))
-					// urnetwork: the stop of a pending timer is counted for the
-					// timer census (URNETWORK.md)
-					defer stopCensusTimer(deadlineTimer, TimerCensusSiteStreamReadTimer)
+				// urnetwork: the stream's timer, made at its first wait; a
+				// Reset is counted for the timer census (URNETWORK.md)
+				if s.deadlineTimer == nil {
+					s.deadlineTimer = time.NewTimer(monotime.Until(deadline))
 				} else {
-					// urnetwork: the Reset is counted for the timer census
-					// (URNETWORK.md)
-					resetCensusTimer(deadlineTimer, monotime.Until(deadline), TimerCensusSiteStreamReadTimer)
+					resetCensusTimer(s.deadlineTimer, monotime.Until(deadline), TimerCensusSiteStreamReadTimer)
 				}
+				deadlineTimerArmed = true
 				select {
 				case <-s.readChan:
-				case <-deadlineTimer.C:
+				case <-s.deadlineTimer.C:
 				}
 			}
 			s.mutex.Lock()
@@ -292,7 +301,14 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	var deadlineTimer *time.Timer
+	deadlineTimerArmed := false
+	// urnetwork: the stop of the stream's deadline timer, pending as the call
+	// returns, is counted for the timer census (URNETWORK.md)
+	defer func() {
+		if deadlineTimerArmed {
+			stopCensusTimer(s.deadlineTimer, TimerCensusSiteStreamReadTimer)
+		}
+	}()
 
 	for {
 		if s.currentFrameIsLast && s.currentFrame == nil {
@@ -368,19 +384,17 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 		if deadline.IsZero() {
 			<-s.readChan
 		} else {
-			if deadlineTimer == nil {
-				deadlineTimer = time.NewTimer(monotime.Until(deadline))
-				// urnetwork: the stop of a pending timer is counted for the
-				// timer census (URNETWORK.md)
-				defer stopCensusTimer(deadlineTimer, TimerCensusSiteStreamReadTimer)
+			// urnetwork: the stream's timer, made at its first wait; a Reset
+			// is counted for the timer census (URNETWORK.md)
+			if s.deadlineTimer == nil {
+				s.deadlineTimer = time.NewTimer(monotime.Until(deadline))
 			} else {
-				// urnetwork: the Reset is counted for the timer census
-				// (URNETWORK.md)
-				resetCensusTimer(deadlineTimer, monotime.Until(deadline), TimerCensusSiteStreamReadTimer)
+				resetCensusTimer(s.deadlineTimer, monotime.Until(deadline), TimerCensusSiteStreamReadTimer)
 			}
+			deadlineTimerArmed = true
 			select {
 			case <-s.readChan:
-			case <-deadlineTimer.C:
+			case <-s.deadlineTimer.C:
 			}
 		}
 		s.mutex.Lock()
