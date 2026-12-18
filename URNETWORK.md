@@ -42,6 +42,11 @@ with:
     `datagram_queue.go`, `connection.go` (`SendDatagram`, the added
     `Conn.ReleaseDatagram`), `packet_packer.go`,
     `internal/wire/datagram_frame.go` and `internal/wire/frame_parser.go`;
+    window updates and MTU probes, the added
+    `internal/wire/urnetwork_window_update_pool.go`, in `receive_stream.go`,
+    `connection.go`, `retransmission_queue.go`, `packet_packer.go`,
+    `internal/wire/frame_parser.go`, `max_data_frame.go` and
+    `max_stream_data_frame.go`, with `FreeList.Prefill`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -788,6 +793,19 @@ stood: the run loop's timers (see the run loop timer above), then:
     1,452 bytes.
   - 64 free buffers and 64 free frames are kept (`utils.FreeList`), the same
     on every platform.
+- Window updates and MTU probes. A connection and its streams made a new
+  MAX_DATA or MAX_STREAM_DATA frame for each window update they sent as data
+  was read, the frame parser a new one for each it received, and the packer a
+  new slice for each MTU probe. Now an update to send comes free
+  (`wire.GetMaxDataFrame`, `wire.GetMaxStreamDataFrame`, 64 of each kept, 8
+  made as the process starts, `FreeList.Prefill`, as a connection sends its
+  first only once a window's worth is read) and goes back once the packet
+  that carried it is acknowledged (the app data ack handler of
+  `retransmission_queue.go`, `wire.PutWindowUpdateFrame`); a lost one is
+  queued again, the same frame, as before. A received one is parsed into the
+  parser's own frame, reused, as the connection keeps none of a window update
+  it handles. An MTU probe is packed in the packer's slice
+  (`appDataFrames`), as the connection registers the probe at once.
 
 ### Tests
 
@@ -819,11 +837,16 @@ or by the functions it names, both endpoints counted:
   payload given back with `ReleaseDatagram` (3,248 bytes a DATAGRAM round
   trip with three copies, both endpoints).
 
+- `TestUrnetworkScratchAllocWindowUpdates`: nothing allocated for window
+  updates sent and received or for MTU probes (192-224 bytes over the 64
+  messages with new frames).
+
 `urnetwork_datagram_buffers_test.go`: until the application gives a payload
 back, payloads are received into slices of their length; after, a received
 payload the application keeps never shares a buffer with one received after
 it, before or after others are given back, and one given back is free again,
-a foreign slice left alone; a sent frame goes back with its buffer once acknowledged, lost or
+a foreign slice left alone; a sent frame goes back with its buffer once
+acknowledged, lost or
 discarded, and a payload larger than a buffer gets its own, never kept.
 `internal/wire/urnetwork_datagram_frame_test.go`: the parser returns its own
 frame, reused, over the packet's bytes, allocating nothing.

@@ -152,7 +152,11 @@ func (q *retransmissionQueueHandshakeAckHandler) OnLost(f wire.Frame) {
 
 type retransmissionQueueAppDataAckHandler retransmissionQueue
 
-func (q *retransmissionQueueAppDataAckHandler) OnAcked(wire.Frame) {}
+// urnetwork: an acknowledged window update goes back free
+// (wire.PutWindowUpdateFrame)
+func (q *retransmissionQueueAppDataAckHandler) OnAcked(f wire.Frame) {
+	wire.PutWindowUpdateFrame(f)
+}
 func (q *retransmissionQueueAppDataAckHandler) OnLost(f wire.Frame) {
 	(*retransmissionQueue)(q).addAppData(f)
 }

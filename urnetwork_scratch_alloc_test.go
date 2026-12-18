@@ -397,3 +397,15 @@ func TestUrnetworkScratchAllocDatagramPayloads(t *testing.T) {
 		"quic-go.(*Conn).SendDatagram", "wire.parseDatagramFrame", "wire.(*FrameParser).ParseDatagramFrame",
 		"quic-go.(*datagramQueue).HandleDatagramFrame", "quic-go.(*datagramQueue).Receive")
 }
+
+// The window updates a connection and its streams send as data is read come
+// free and go back once acknowledged, the ones received are parsed into the
+// parser's own frames, and an MTU probe is packed in the packer's slice:
+// nothing is allocated for them. Upstream made a new frame for each update
+// sent and received, and a new slice for each probe.
+func TestUrnetworkScratchAllocWindowUpdates(t *testing.T) {
+	requireNoScratchAllocBy(t, "stream", measureScratchAllocTestStream(t),
+		"quic-go.(*ReceiveStream).getControlFrame", "quic-go.(*Conn).sendPackets",
+		"wire.parseMaxStreamDataFrame", "wire.parseMaxDataFrame", "wire.(*FrameParser).ParseLessCommonFrame",
+		"quic-go.(*packetPacker).PackMTUProbePacket")
+}

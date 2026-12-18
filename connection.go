@@ -2585,7 +2585,9 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 	}
 
 	if offset := c.connFlowController.GetWindowUpdate(now); offset > 0 {
-		c.framer.QueueControlFrame(&wire.MaxDataFrame{MaximumData: offset})
+		// urnetwork: a free frame, given back once acknowledged
+		// (wire.GetMaxDataFrame)
+		c.framer.QueueControlFrame(wire.GetMaxDataFrame(offset))
 	}
 	if cf := c.cryptoStreamManager.GetPostHandshakeData(protocol.MaxPostHandshakeCryptoFrameSize); cf != nil {
 		c.queueControlFrame(cf)

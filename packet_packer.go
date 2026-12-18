@@ -813,8 +813,11 @@ func (p *packetPacker) packPTOProbePacket1RTT(maxPacketSize protocol.ByteCount, 
 }
 
 func (p *packetPacker) PackMTUProbePacket(ping ackhandler.Frame, size protocol.ByteCount, v protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
+	// urnetwork: in the packer's slice, which the connection's registering
+	// the probe copies from (appDataFrames)
+	p.appDataFrames = append(p.appDataFrames[:0], ping)
 	pl := payload{
-		frames: []ackhandler.Frame{ping},
+		frames: p.appDataFrames,
 		length: ping.Frame.Length(v),
 	}
 	buffer := getPacketBuffer()

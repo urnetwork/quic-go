@@ -158,6 +158,18 @@ func (l *FreeList[T]) GrowAtLeast(n int) *FreeList[T] {
 	return l
 }
 
+// Prefill makes items into the list until it holds n, up to its room, for
+// items a process gets so seldom that the first may come long after it
+// started, which a list that made none ahead would then make. Returns the list.
+func (l *FreeList[T]) Prefill(n int) *FreeList[T] {
+	for l.count.Load() < int64(n) && l.count.Load() < l.maxCount {
+		if !l.tryPut(l.makeItem()) {
+			break
+		}
+	}
+	return l
+}
+
 // Count returns the items the free list holds, the pool's aside.
 func (l *FreeList[T]) Count() int {
 	return int(l.count.Load())

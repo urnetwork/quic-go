@@ -563,11 +563,10 @@ func (s *ReceiveStream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, 
 	}
 
 	s.queuedMaxStreamData = false
+	// urnetwork: a free frame, given back once acknowledged
+	// (wire.GetMaxStreamDataFrame)
 	return ackhandler.Frame{
-		Frame: &wire.MaxStreamDataFrame{
-			StreamID:          s.streamID,
-			MaximumStreamData: s.flowController.GetWindowUpdate(now),
-		},
+		Frame: wire.GetMaxStreamDataFrame(s.streamID, s.flowController.GetWindowUpdate(now)),
 	}, true, false
 }
 

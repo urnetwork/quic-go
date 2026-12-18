@@ -135,3 +135,17 @@ func TestUrnetworkFreeListGrowsAtLeast(t *testing.T) {
 	require.Equal(t, 13, *made)
 	require.Equal(t, 6, l.Count())
 }
+
+// Prefill makes items into the list up to the count asked, within its room,
+// and a Get then makes none.
+func TestUrnetworkFreeListPrefill(t *testing.T) {
+	l, made := newFreeListTestList(8)
+	require.Same(t, l, l.Prefill(3))
+	require.Equal(t, 3, *made)
+	require.Equal(t, 3, l.Count())
+	l.Get()
+	require.Equal(t, 3, *made)
+	l.Prefill(100)
+	require.Equal(t, 8, l.Count())
+	require.Equal(t, 9, *made)
+}
