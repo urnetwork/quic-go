@@ -22,6 +22,8 @@ type FrameParser struct {
 	// To avoid allocating when parsing, keep a single ACK frame struct.
 	// It is used over and over again.
 	ackFrame *AckFrame
+	// urnetwork: and a single DATAGRAM frame (ParseDatagramFrame)
+	datagramFrame *DatagramFrame
 }
 
 // NewFrameParser creates a new frame parser.
@@ -31,6 +33,7 @@ func NewFrameParser(supportsDatagrams, supportsResetStreamAt, supportsAckFrequen
 		supportsResetStreamAt: supportsResetStreamAt,
 		supportsAckFrequency:  supportsAckFrequency,
 		ackFrame:              &AckFrame{},
+		datagramFrame:         &DatagramFrame{},
 	}
 }
 
@@ -105,9 +108,16 @@ func (p *FrameParser) ParseAckFrame(frameType FrameType, data []byte, encLevel p
 	return p.ackFrame, l, nil
 }
 
+// urnetwork: ParseDatagramFrame returns the parser's DATAGRAM frame, reused
+// for the next one it parses, and the frame's Data is data's: both are valid
+// until the next DATAGRAM frame is parsed and as long as data is. The
+// connection copies a received payload out as it handles the frame, so
+// parsing it copies nothing (URNETWORK.md, "A message's scratch").
 func (p *FrameParser) ParseDatagramFrame(frameType FrameType, data []byte, v protocol.Version) (*DatagramFrame, int, error) {
-	f, l, err := parseDatagramFrame(data, frameType, v)
+	f := p.datagramFrame
+	l, err := parseDatagramFrameInto(f, data, frameType, v)
 	if err != nil {
+		f.Data = nil
 		return nil, 0, &qerr.TransportError{
 			ErrorCode:    qerr.FrameEncodingError,
 			FrameType:    uint64(frameType),

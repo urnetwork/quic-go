@@ -3087,7 +3087,7 @@ func (c *Conn) SendDatagram(p []byte) error {
 		return errors.New("datagram support disabled")
 	}
 
-	f := &wire.DatagramFrame{DataLenPresent: true}
+	f := wire.DatagramFrame{DataLenPresent: true}
 	// The payload size estimate is conservative.
 	// Under many circumstances we could send a few more bytes.
 	maxDataLen := min(
@@ -3097,9 +3097,14 @@ func (c *Conn) SendDatagram(p []byte) error {
 	if protocol.ByteCount(len(p)) > maxDataLen {
 		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}
-	f.Data = make([]byte, len(p))
-	copy(f.Data, p)
-	return c.datagramQueue.Add(f)
+	// urnetwork: a free frame with a free buffer, given back once sent and
+	// acknowledged or lost, or discarded (datagram_queue.go)
+	queued := getDatagramFrame(p)
+	if err := c.datagramQueue.Add(queued); err != nil {
+		putDatagramFrame(queued)
+		return err
+	}
+	return nil
 }
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.
@@ -3108,6 +3113,21 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 		return nil, errors.New("datagram support disabled")
 	}
 	return c.datagramQueue.Receive(ctx)
+}
+
+// urnetwork: ReleaseDatagram gives back a message ReceiveDatagram returned,
+// once the caller is done with it: the connection may hand its buffer out
+// again, so the caller must not use it, or any slice of it, afterwards. Once
+// a caller gives one back, the connection receives into free buffers of the
+// largest payload's size, given out and back this way; until then, into
+// slices of each payload's length, as before. A message never given back is
+// the caller's, as every one was, and is left to the collector. Safe to call
+// concurrently (URNETWORK.md, "A message's scratch").
+func (c *Conn) ReleaseDatagram(datagram []byte) {
+	if c.datagramQueue != nil {
+		c.datagramQueue.rcvReleases.Store(true)
+	}
+	putDatagramBuffer(datagram)
 }
 
 // LocalAddr returns the local address of the QUIC connection.

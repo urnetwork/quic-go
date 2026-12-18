@@ -38,7 +38,10 @@ with:
     `internal/ackhandler/packet.go`; a sent packet's frame slices and the
     sent packet history's array, in `packet_packer.go`,
     `internal/ackhandler/packet.go`, `sent_packet_handler.go` and
-    `sent_packet_history.go`;
+    `sent_packet_history.go`; DATAGRAM payloads in free buffers, in
+    `datagram_queue.go`, `connection.go` (`SendDatagram`, the added
+    `Conn.ReleaseDatagram`), `packet_packer.go`,
+    `internal/wire/datagram_frame.go` and `internal/wire/frame_parser.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -754,6 +757,37 @@ stood: the run loop's timers (see the run loop timer above), then:
   fill at most half of it (`packetsArray`), and a history that empties starts
   again at the array's start, so a history reuses one array while it holds no
   more than half as many packets as the array.
+- DATAGRAM payloads in free buffers (`datagram_queue.go`, `connection.go`,
+  `packet_packer.go`, `internal/wire`). A DATAGRAM was copied three times into
+  new slices: `SendDatagram` copied the payload into a new frame to queue it,
+  the frame parser copied a received payload out of the packet, and the
+  receive queue copied it again for `ReceiveDatagram`. Now:
+  - `SendDatagram` copies the payload into a free frame's free buffer
+    (`getDatagramFrame`; buffers hold 1,452 bytes, the largest packet's
+    payload, as a DATAGRAM frame fits in one packet; a larger payload gets a
+    buffer of its own, never kept). The packer gives the frame a handler
+    (`datagramFrameHandler`) that gives it back with its buffer once the
+    packet that carried it is acknowledged or lost, which is as long as the
+    sent packet held the frame before; a frame the packer discards unsent
+    goes back at once (`datagramQueue.Discard`), and one the queue refuses as
+    it closes too. DATAGRAM frames are still never retransmitted.
+  - `FrameParser.ParseDatagramFrame` returns the parser's own frame, reused,
+    whose `Data` is the packet's, as it reuses its ACK frame; the connection
+    handles the frame before it releases the packet.
+  - The receive queue copies the payload, only when it has room for it, into
+    a free buffer once the application has given one back with the added
+    `Conn.ReleaseDatagram`, and into a slice of its length, as before, until
+    then, and keeps its payloads in a ring (`ringbuffer.RingBuffer`) rather
+    than a slice that moved forward and grew again. `ReceiveDatagram`
+    returns that buffer, the application's as every payload was;
+    `ReleaseDatagram` gives it back once the application is done with it,
+    which connect does once it has copied the fragment into its message. A
+    payload never given back is left to the collector, and an application
+    that never gives one back receives slices of its payloads' lengths, as
+    it did; one that does receives payloads with the buffer's capacity,
+    1,452 bytes.
+  - 64 free buffers and 64 free frames are kept (`utils.FreeList`), the same
+    on every platform.
 
 ### Tests
 
@@ -779,7 +813,20 @@ or by the functions it names, both endpoints counted:
 
 - `TestUrnetworkScratchAllocSentPacketFrames`: nothing allocated by the
   framer's `Append`, the packer's composition, `SentPacket` or the history
-  (258-321 bytes a stream message with new slices).
+  (258-321 bytes a stream message with new slices);
+- `TestUrnetworkScratchAllocDatagramPayloads`: nothing allocated by
+  `SendDatagram`, the DATAGRAM frame's parse or the receive queue, each
+  payload given back with `ReleaseDatagram` (3,248 bytes a DATAGRAM round
+  trip with three copies, both endpoints).
+
+`urnetwork_datagram_buffers_test.go`: until the application gives a payload
+back, payloads are received into slices of their length; after, a received
+payload the application keeps never shares a buffer with one received after
+it, before or after others are given back, and one given back is free again,
+a foreign slice left alone; a sent frame goes back with its buffer once acknowledged, lost or
+discarded, and a payload larger than a buffer gets its own, never kept.
+`internal/wire/urnetwork_datagram_frame_test.go`: the parser returns its own
+frame, reused, over the packet's bytes, allocating nothing.
 
 `internal/ackhandler/urnetwork_sent_packet_history_test.go`: packets sent three
 at a time and acknowledged but for two are tracked as before, and the history

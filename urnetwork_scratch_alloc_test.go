@@ -385,3 +385,15 @@ func TestUrnetworkScratchAllocSentPacketFrames(t *testing.T) {
 	requireNoScratchAllocBy(t, "stream", measureScratchAllocTestStream(t), funcs...)
 	requireNoScratchAllocBy(t, "datagram", measureScratchAllocTestDatagram(t), funcs...)
 }
+
+// A DATAGRAM sent and received allocates nothing for its payload: SendDatagram
+// copies it into a free frame's buffer, given back once the packet is
+// acknowledged or lost, the parser hands the connection the payload where the
+// packet holds it, and the received payload is copied into a free buffer,
+// given back by ReleaseDatagram. Upstream copied the payload three times into
+// new slices: to queue it, to parse it and to hand it on.
+func TestUrnetworkScratchAllocDatagramPayloads(t *testing.T) {
+	requireNoScratchAllocBy(t, "datagram", measureScratchAllocTestDatagram(t),
+		"quic-go.(*Conn).SendDatagram", "wire.parseDatagramFrame", "wire.(*FrameParser).ParseDatagramFrame",
+		"quic-go.(*datagramQueue).HandleDatagramFrame", "quic-go.(*datagramQueue).Receive")
+}
