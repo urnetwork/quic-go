@@ -353,3 +353,10 @@ func TestUrnetworkScratchAllocStreamDeadlineTimer(t *testing.T) {
 	requireNoScratchAllocBy(t, "stream", measureScratchAllocTestStream(t),
 		"quic-go.(*SendStream).write", "quic-go.(*ReceiveStream).readImpl", "quic-go.(*ReceiveStream).peekImpl")
 }
+
+// A received STREAM frame is queued for reading with its pooled frame's
+// callback, made once for the frame, and allocates nothing. Upstream passed
+// the frame's PutBack method value, a closure allocated for each frame.
+func TestUrnetworkScratchAllocReceivedStreamFrame(t *testing.T) {
+	requireNoScratchAllocBy(t, "stream", measureScratchAllocTestStream(t), "quic-go.(*ReceiveStream).handleStreamFrameImpl")
+}

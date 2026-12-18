@@ -30,7 +30,8 @@ with:
     `internal/ackhandler/sent_packet_handler.go`, and its config field in
     `interface.go`, `config.go` and `config_test.go`;
   - a message's scratch: the deadline timer of a stream, in
-    `send_stream.go` and `receive_stream.go`;
+    `send_stream.go` and `receive_stream.go`; a received STREAM frame's
+    callback, in `receive_stream.go` and `internal/wire/stream_frame.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -699,6 +700,13 @@ stood: the run loop's timers (see the run loop timer above), then:
   wait Resets a timer that its last call stopped, which may still be in its
   P's heap until its time, where upstream inserted a new one; the deadlines
   connect sets are seconds out, and the census counts each such Reset.
+- A received STREAM frame's callback (`receive_stream.go`,
+  `internal/wire/stream_frame.go`). The frame sorter takes a callback that
+  puts the frame back once its data is read, and the stream passed the
+  frame's `PutBack` method value, a closure allocated for each frame.
+  `StreamFrame.PutBackFunc` returns `PutBack` as a func value made once for a
+  pooled frame, which the pool reuses, and none for a frame not from the
+  pool, whose `PutBack` does nothing.
 
 ### Tests
 
@@ -714,4 +722,7 @@ or by the functions it names, both endpoints counted:
   bytes a stream message with a new timer for each deadline);
 - `TestUrnetworkScratchAllocStreamDeadlineTimer`: nothing allocated by a
   stream's Write, Read or Peek themselves (1,130 bytes a stream message with a
-  timer for each call).
+  timer for each call);
+- `TestUrnetworkScratchAllocReceivedStreamFrame`: nothing allocated by
+  `handleStreamFrameImpl` (128 bytes a stream message, a closure for each
+  frame).

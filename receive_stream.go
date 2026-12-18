@@ -482,7 +482,9 @@ func (s *ReceiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now monot
 	if s.cancelledLocally {
 		return nil
 	}
-	if err := s.frameQueue.Push(frame.Data, frame.Offset, frame.PutBack); err != nil {
+	// urnetwork: the frame's callback, made once for a pooled frame
+	// (PutBackFunc), where the method value allocated one for each frame
+	if err := s.frameQueue.Push(frame.Data, frame.Offset, frame.PutBackFunc()); err != nil {
 		return err
 	}
 	s.signalRead()
