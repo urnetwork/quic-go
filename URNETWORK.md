@@ -47,6 +47,9 @@ with:
     `connection.go`, `retransmission_queue.go`, `packet_packer.go`,
     `internal/wire/frame_parser.go`, `max_data_frame.go` and
     `max_stream_data_frame.go`, with `FreeList.Prefill`;
+    a socket read and written with no address allocated, the added
+    `urnetwork_batch_reader.go`, `urnetwork_batch_reader_linux.go` and
+    `urnetwork_batch_reader_other.go`, in `sys_conn_oob.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -806,6 +809,33 @@ stood: the run loop's timers (see the run loop timer above), then:
   parser's own frame, reused, as the connection keeps none of a window update
   it handles. An MTU probe is packed in the packer's slice
   (`appDataFrames`), as the connection registers the probe at once.
+- A socket read and written with no address allocated (`sys_conn_oob.go`,
+  `urnetwork_batch_reader*.go`). An oobConn read its socket with x/net's
+  `ReadBatch`, which parses every packet's sender into a new `net.UDPAddr`,
+  and wrote with `WriteMsgUDP`, which makes a new `syscall.Sockaddr` for
+  every packet: three allocations a packet. A packet conn that isn't itself
+  a batch conn is now read with a reader of its own: on Linux, any such conn,
+  the same `recvmmsg` through its raw conn into the same buffers as x/net,
+  with headers made once, waiting on the socket the same way (`RawConn.Read`)
+  and returning the same errors (`os.NewSyscallError("recvmmsg", …)`); on
+  darwin and freebsd, where x/net reads one message with `recvmsg`, a
+  `*net.UDPConn`, or a wrapper's that it returns as the added
+  `NetUDPConner` (`NetUDPConn() *net.UDPConn`), one message with
+  `ReadMsgUDPAddrPort`; any other conn as before. The sender's address is made as x/net makes it, a
+  4-byte IP for an IPv4 socket address and a 16-byte one otherwise, with the
+  zone named by its interface, and the last sender's is handed on again
+  while packets come from it (a `net.Addr` is never written to). A
+  `*net.UDPConn`, or a `NetUDPConner`'s socket, is written with
+  `WriteMsgUDPAddrPort`, to the address unmapped, which writes to the same
+  socket address `WriteMsgUDP` did on an IPv4 or an IPv6 socket; an address
+  with no IP still goes through `WriteMsgUDP`, and so does any other conn,
+  through its own `WriteMsgUDP`, so a wrapper that names no socket sees its
+  writes as before. A wrapper that only caps its socket's buffer sizes, as
+  connect's carriers' do, names its socket so its packets are read and
+  written directly. A conn that brings its own `ReadBatch` is read as
+  before. One difference on darwin and freebsd: an `EINTR`, which x/net
+  returned as an error that closes the transport, is retried by the net
+  package.
 
 ### Tests
 
@@ -840,6 +870,16 @@ or by the functions it names, both endpoints counted:
 - `TestUrnetworkScratchAllocWindowUpdates`: nothing allocated for window
   updates sent and received or for MTU probes (192-224 bytes over the 64
   messages with new frames).
+
+`urnetwork_batch_reader_test.go` (darwin, linux, freebsd): batches of
+packets written and read between two loopback sockets through oobConns, on
+IPv4 and IPv6 and through a wrapper that names its socket, carry their
+payloads and senders' addresses and allocate nothing once the free buffers
+hold them (24 allocations a batch of eight with x/net's reads and
+`WriteMsgUDP`); a wrapper that names no socket is written through its own
+`WriteMsgUDP`. The oobConn tests of ECN, packet info,
+dual-stack senders and batched reads in `sys_conn_oob_test.go` run through
+the new reader on Linux.
 
 `urnetwork_datagram_buffers_test.go`: until the application gives a payload
 back, payloads are received into slices of their length; after, a received
