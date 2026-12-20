@@ -17,7 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/urnetwork/quic-go/internal/monotime"
+	"github.com/urnetwork/quic-go/v2026/internal/monotime"
 )
 
 // A loop's waits, as the time since the loop started of each wake for its

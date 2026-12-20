@@ -6,11 +6,11 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/urnetwork/quic-go/internal/ackhandler"
-	"github.com/urnetwork/quic-go/internal/protocol"
-	"github.com/urnetwork/quic-go/internal/utils"
-	"github.com/urnetwork/quic-go/internal/utils/ringbuffer"
-	"github.com/urnetwork/quic-go/internal/wire"
+	"github.com/urnetwork/quic-go/v2026/internal/ackhandler"
+	"github.com/urnetwork/quic-go/v2026/internal/protocol"
+	"github.com/urnetwork/quic-go/v2026/internal/utils"
+	"github.com/urnetwork/quic-go/v2026/internal/utils/ringbuffer"
+	"github.com/urnetwork/quic-go/v2026/internal/wire"
 )
 
 // The queue lengths a Config leaves unset (URNETWORK.md).
