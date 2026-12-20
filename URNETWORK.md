@@ -776,7 +776,9 @@ stood: the run loop's timers (see the run loop timer above), then:
   composed each 0-RTT and 1-RTT packet's control frames, DATAGRAM and STREAM
   frames in new slices, which the sent packet then held until it was
   acknowledged or lost. It now composes them in two slices of its own
-  (`appDataFrames`, `appDataStreamFrames`), reused for each packet, and
+  (`appDataFrames`, `appDataStreamFrames`), reused for each packet, which
+  composing the next one first empties (`dropAppDataFrames`), so they keep no
+  acknowledged packet's streams reachable, and
   `SentPacket` copies them into the sent packet's own slices, which a free
   packet keeps, emptied, for its next use; slices are made with room for four
   frames (`PacketFramesCap`), a new packet's included. The connection
@@ -896,6 +898,11 @@ or by the functions it names, both endpoints counted:
 - `TestUrnetworkScratchAllocWindowUpdates`: nothing allocated for window
   updates sent and received or for MTU probes (192-224 bytes over the 64
   messages with new frames).
+
+`urnetwork_packer_frames_test.go`: eight streams whose frames left in one
+packet are unreachable once they are closed and acknowledged, the connection
+open, and composing an ACK-only packet, nothing, or an MTU probe drops the
+frames of the packet before.
 
 `urnetwork_qlog_window_updates_test.go`: two window updates of a kind in one
 received packet are logged each with its own values, a sent one's event keeps
