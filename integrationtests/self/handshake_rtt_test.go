@@ -48,8 +48,16 @@ func testHandshakeRTTRetry(t *testing.T, doRetry bool) {
 
 func TestHandshakeRTTHelloRetryRequest(t *testing.T) {
 	tlsConf := getTLSConfig()
-	tlsConf.CurvePreferences = []tls.CurveID{tls.CurveP384}
+	// Without CurvePreferences, a Go client offers P-521 but sends no key share for it,
+	// so the server has to ask for one. It does send a P-384 key share since Go 1.27.5.
+	tlsConf.CurvePreferences = []tls.CurveID{tls.CurveP521}
+	var helloRetryRequest bool
+	tlsConf.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		helloRetryRequest = info.HelloRetryRequest
+		return nil, nil
+	}
 	rtts := testHandshakeMeasureHandshake(t, nil, tlsConf, getQuicConfig(nil))
+	require.True(t, helloRetryRequest)
 	require.GreaterOrEqual(t, rtts, float64(2))
 	require.Less(t, rtts, float64(2.1))
 }
