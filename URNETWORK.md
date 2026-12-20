@@ -6,7 +6,8 @@ v0.61.0` (module zip `h1:ui88A53s8MSVYLC56en0KQ17HARk+9986Dn0SBfKNvA=`)
 with:
 
 - these narrowly scoped changes, each described below:
-  - the run loop timer, in `connection.go`;
+  - the run loop timer, in `connection.go` with the added
+    `urnetwork_conn_timers.go`;
   - one GOAWAY per connection in a graceful http3 shutdown, in
     `http3/server.go`;
   - the header phase of an http3 request stream, in `http3/server.go` with
@@ -28,6 +29,31 @@ with:
     `connection.go`, `connection_logging.go`, `mtu_discoverer.go` and
     `internal/ackhandler/sent_packet_handler.go`, and its config field in
     `interface.go`, `config.go` and `config_test.go`;
+  - a message's scratch: the deadline timer of a stream, in
+    `send_stream.go` and `receive_stream.go`; a received STREAM frame's
+    callback, in `receive_stream.go` and `internal/wire/stream_frame.go`;
+    free lists that collections don't empty, the added
+    `internal/utils/urnetwork_free_list.go`, in front of the pools of
+    `buffer_pool.go`, `internal/wire/pool.go` and
+    `internal/ackhandler/packet.go`; a sent packet's frame slices and the
+    sent packet history's array, in `packet_packer.go`,
+    `internal/ackhandler/packet.go`, `sent_packet_handler.go` and
+    `sent_packet_history.go`; DATAGRAM payloads in free buffers, in
+    `datagram_queue.go`, `connection.go` (`SendDatagram`, the added
+    `Conn.ReleaseDatagram`), `packet_packer.go`,
+    `internal/wire/datagram_frame.go` and `internal/wire/frame_parser.go`;
+    window updates and MTU probes, the added
+    `internal/wire/urnetwork_window_update_pool.go`, in `receive_stream.go`,
+    `connection.go`, `retransmission_queue.go`, `packet_packer.go`,
+    `internal/wire/frame_parser.go`, `max_data_frame.go` and
+    `max_stream_data_frame.go`, with `FreeList.Prefill`;
+    a socket read and written with no address allocated, the added
+    `urnetwork_batch_reader.go`, `urnetwork_batch_reader_linux.go` and
+    `urnetwork_batch_reader_other.go`, in `sys_conn_oob.go`;
+    free list counts sized from the process's memory budget, the added
+    `urnetwork_free_list_scale.go` (`SetFreeListScale`, `FreeListHeld`,
+    `FreeListStats`), in `internal/utils/urnetwork_free_list.go` and each
+    list's `Register`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -43,6 +69,7 @@ with:
   upstream's workflows ran them, and the module zip never held them.
 
 The tests of the changes are the added `urnetwork_conn_timer_test.go`,
+`urnetwork_scratch_alloc_test.go`,
 `urnetwork_conn_group_test.go`, `urnetwork_conn_group_oob_test.go`,
 `urnetwork_conn_group_linux_test.go`, `urnetwork_queue_limits_test.go`,
 `urnetwork_handshake_trace_test.go`,
@@ -101,27 +128,48 @@ A connection's run loop calls `maybeResetTimer` on each iteration, and
 upstream re-arms the loop's timer with `c.timer.Reset(monotime.Until(deadline))`
 whether the deadline changed or not. The loop waits on the timer's channel in
 a select, so the channel timer is in the runtime's timer heap while the loop
-waits, and stays there between waits until it fires or is stopped. A `Reset`
-of a timer in the heap to another time makes its P scan every timer in the
-heap (`runtime.(*timers).adjust`). In a connect process, with about 32,000
-timers per P, these resets were 37–54% of the re-arms that cause those scans
-(CPUOPT4 Part A §3.4).
+waits, and stays there between waits until it fires or its time passes. A
+`Reset` of a timer in the heap to another time makes its P scan every timer in
+the heap once that time comes (`runtime.(*timers).adjust`), and the loop's
+deadlines are often a few milliseconds out. In a connect process, with about
+32,000 timers per P, these resets were 37–54% of the re-arms that cause those
+scans (CPUOPT4 Part A §3.4). Arming a new timer for each new deadline instead,
+as this fork first did, allocated a timer, about 200 bytes, three to four
+times for each message a connection sent and received (connect's
+`memory_bound_scratch_transport_test.go`, 2026-12-18).
 
-The change, all in `connection.go`:
+So the loop keeps up to four timers (`connLoopTimers`, in the added
+`urnetwork_conn_timers.go`) and waits on one of them, the active timer, which
+is never armed later than the loop's deadline:
 
 - `resetTimer(deadline)` replaces the three `Reset` calls in
-  `maybeResetTimer`. A timer still pending for the same deadline is kept: it
-  fires at that deadline, which is when the `Reset` would have armed it for,
-  and if the deadline has passed its value is received at once, as the `Reset`
-  made it fire at once. Any other deadline, or the same deadline after the
-  timer fired, stops the timer and arms a new one with `time.NewTimer` for that
-  deadline. The stopped timer leaves the heap at its time; the new one is an
-  insert.
-- The `Conn` keeps `timerDeadline` and `timerPending`, set where the timer is
-  armed; the run loop clears `timerPending` when it receives from the timer's
-  channel.
+  `maybeResetTimer`. A deadline at or after the active timer's keeps the timer
+  as it is: it fires at the deadline, or before it, for a deadline the loop no
+  longer waits for.
+- The run loop asks `fired` when it receives from the active timer's channel.
+  A fire for an earlier deadline than the loop's wakes the loop for nothing: it
+  goes back to the top of the loop, as a wake on a received packet that
+  processed none does, re-arms the timer for its deadline and waits on. The
+  loop's work after a wait runs only for the deadline it waited for.
+- A timer that fired is re-armed with `Reset`: the fire took it out of the
+  heap, so the `Reset` is an insert when the loop waits on it.
+- A deadline earlier than the active timer's parks the active timer as it is,
+  unwatched, and waits on another: one parked for that deadline; else one
+  whose time passed a millisecond ago or more, which its P has taken out of
+  its heap at its next timer check, re-armed; else the parked one armed latest
+  before the deadline, which fires early for nothing; else a new timer, while
+  the set holds fewer than four; else the active timer is `Reset` for the
+  deadline, the one case that may set off a scan, as upstream's every re-arm
+  could.
+- The loop stops every timer it keeps as it ends.
 
-No deadline computation, wake-up condition or timer instant changes.
+So the loop wakes for each deadline at the instant it did, and its work then
+is the same; no deadline computation or wake-up condition changes, and a timer
+never fires after the loop's deadline. A connection holds up to four timers
+where it held one, and the loop may wake early for nothing, at most once each
+time it armed a timer, as a deadline moved later before it came. A message
+round trip arms no new timer once a connection has the timers its deadlines
+use.
 
 ### Tests
 
@@ -129,14 +177,22 @@ No deadline computation, wake-up condition or timer instant changes.
 the repository root:
 
 - under virtual time, a loop like the connection's, with deadlines that stay,
-  move earlier or later, or are already due, and events that wake the loop
-  first, fires at the same instants with `resetTimer` as with upstream's
-  `Reset`, over 100 seeds of 1,000 iterations;
-- an unchanged pending deadline keeps its timer; a changed one, or one whose
-  timer fired, gets a new timer and the last is stopped.
+  move earlier or later, are already due or far out, and events that wake the
+  loop first, re-arming as the run loop does on a fire for nothing, wakes for
+  its deadline at the same instants with `resetTimer` as with upstream's
+  `Reset`, over 100 seeds of 1,000 iterations, and wakes for nothing in some;
+- a later deadline keeps the timer; earlier ones wait on new timers up to
+  four, then the active one is moved; a timer that fired is re-armed and fires
+  at its deadline; a parked timer before the deadline is waited on, and its
+  early fire is reported stale; a parked timer whose time passed is armed
+  again.
 
-The upstream suite passes: `go test -short .` here ran 742 tests with this
-change.
+`urnetwork_scratch_alloc_test.go` (`TestUrnetworkScratchAllocConnTimer`): an
+established client and server on a simulated network in a synctest bubble
+exchange 64 stream messages of 4 KiB and 64 DATAGRAMs of 500 bytes, each way,
+after 32 to warm up, with every allocation sampled; nothing is allocated under
+`resetTimer`. Arming a new timer for each deadline allocated 1,038 bytes a
+stream message there.
 
 ## One GOAWAY per connection in a graceful http3 shutdown
 
@@ -494,15 +550,18 @@ The change:
 - A stream's Read, Peek and Write (`receive_stream.go`, `send_stream.go`)
   count each Reset of the call's deadline timer, with the time then left to
   the deadline, and the timer's stop as the call returns when it is still
-  pending. The timer the call's first wait creates is an insert, and isn't
-  counted. Every Reset is counted as a possible modification, though one after
+  pending. The stream keeps its timer for its later calls (see a message's
+  scratch below): the timer its first wait ever creates is an insert, and
+  isn't counted, and a later call's first wait Resets it, counted. Every Reset
+  is counted as a possible modification, though one after
   a wait that never blocked, because a wake was already queued (such as the
   wake `SetReadDeadline` leaves), finds the timer in no heap and is an insert;
   the census can't tell the two apart.
-- The run loop timer (`connection.go`): `resetTimer` stops a pending timer and
-  arms a new one, and never moves a pending timer (see the run loop timer
-  above), so it counts only those stops. A timer that fired, or a pending one
-  kept for its unchanged deadline, counts nothing.
+- The run loop timer (`connLoopTimers`): `resetTimer` counts the `Reset` of a
+  timer that may still be in a heap, the active timer moved when every timer
+  is in use or a parked one whose time passed, with the time then left to the
+  deadline (see the run loop timer above). A kept timer, one that fired and is
+  re-armed, and a new one count nothing.
 - An http3 server connection's idle timer (`http3/server_conn.go`) counts the
   Reset when the connection's last request stream ends, with the idle timeout,
   and the stops of a pending timer when a request stream starts and in
@@ -532,8 +591,9 @@ the goroutines of its synctest bubble make, since the census is process-wide:
   record one Reset for each wake that leaves them waiting, with the time then
   left to the deadline, and one stop of their pending timer as they return;
   one that its deadline ends records no stop;
-- `resetTimer` records a stop when it replaces a pending timer, and nothing
-  for an unchanged deadline or a timer that fired;
+- `resetTimer` records a Reset when it moves the active timer with every
+  timer in use, or re-arms a parked one whose time passed, and nothing for a
+  kept timer, a re-armed one that fired, or a new one;
 - over a simulated network, a request on an http3 connection records a stop
   at its start and a Reset with the idle timeout at its end; a request beside
   a held one records neither; the connection's close records a stop;
@@ -639,3 +699,234 @@ and `internal/ackhandler/urnetwork_send_flight_hook_test.go`:
   what it does with neither.
 
 The upstream suite passes with this change: `go test -short ./internal/ackhandler/ . ./http3/`.
+
+## A message's scratch
+
+connect's scratch memory bounds (`memory_bound_scratch_transport_test.go`)
+require a message round trip on a live h3 carrier, a stream message or a
+DATAGRAM each way, to allocate nothing: it is charged to no ledger, and on a
+phone what an operation allocates and drops counts toward the footprint until
+the collector runs. On 2026-12-18 a stream message round trip allocated
+2.4-2.6 KiB on the iOS window carrier and a DATAGRAM round trip 2.9-3.2 KiB,
+most of it in quic-go. These changes take quic-go's share out, each as it
+stood: the run loop's timers (see the run loop timer above), then:
+
+- The deadline timer of a stream (`send_stream.go`, `receive_stream.go`). A
+  Write, Read or Peek that waits under a deadline made a timer for the call,
+  and deferred its stop in a closure inside its loop, which the runtime
+  allocates. The stream now keeps the timer it makes at its first wait
+  (`SendStream.deadlineTimer`, `ReceiveStream.deadlineTimer`, Read and Peek
+  never being concurrent) and Resets it at a later call's first wait; a call
+  stops it as it returns when it armed it, in one deferred closure at the
+  top of the call. Each wait fires at the deadline it did. A later call's first
+  wait Resets a timer that its last call stopped, which may still be in its
+  P's heap until its time, where upstream inserted a new one; the deadlines
+  connect sets are seconds out, and the census counts each such Reset.
+- A received STREAM frame's callback (`receive_stream.go`,
+  `internal/wire/stream_frame.go`). The frame sorter takes a callback that
+  puts the frame back once its data is read, and the stream passed the
+  frame's `PutBack` method value, a closure allocated for each frame.
+  `StreamFrame.PutBackFunc` returns `PutBack` as a func value made once for a
+  pooled frame, which the pool reuses, and none for a frame not from the
+  pool, whose `PutBack` does nothing.
+- Free lists that collections don't empty (`internal/utils/urnetwork_free_list.go`).
+  Packet buffers, STREAM frames and sent packets came from `sync.Pool`s, and
+  a collection empties every pool: it drops what a pool held two collections
+  ago, and the first `Get` or `Put` on each pool after it allocates the pool's
+  per-P array and its first chain links again, so a connection allocated for
+  its first messages after each collection, and what the pools held was
+  bounded by nothing but the collections. `utils.FreeList` keeps up to a fixed
+  count of free items in four shards, each behind its own lock (a first pass
+  skips a shard another goroutine holds), in front of a `sync.Pool` that
+  takes what doesn't fit, as it took all of it. A `Get` that finds the list
+  empty and makes a new item also makes as many as the list ever made, or at
+  least a list's least growth (`GrowAtLeast`), into the list, up to its
+  count, so a growing working set makes its items in a few steps and keeps as
+  many again as its largest. The counts, the same on every platform: 64
+  packet buffers of 1,452 bytes (about 93 KiB), 16 made ahead at the first
+  miss, a send queue's and a read batch's worth, and 16 of 20 KiB for GSO
+  batches, 10 made ahead, what a send queue, its write and the batch being
+  packed hold (`buffer_pool.go`), 64 STREAM frames with their 1,452-byte
+  buffers (`internal/wire/pool.go`), 256 sent packets
+  (`internal/ackhandler/packet.go`). What a process holds free is bounded by
+  them while it uses no more; a burst beyond them goes to the pools, as
+  before.
+- Free list counts sized from the memory budget (`urnetwork_free_list_scale.go`,
+  `internal/utils/urnetwork_free_list.go`). The owner's rule is that every
+  scratch allocation is bounded and counted, sized from the memory budget, the
+  same rule on every platform. Each list registers its name and the bytes an
+  item holds (`Register`); `SetFreeListScale(scale)` sets every registered
+  list's count to its own times the scale, rounded, and no fewer than its
+  floor: four items, its least growth or what it prefilled, whichever is
+  most, so a connection's steady working set still fits. A scale outside
+  (0, 1] is 1, the counts above, which a process that never calls it keeps.
+  A list's count is atomic: one lowered holds what it held until Gets take
+  it, a `Put` beyond it goes to the list's `sync.Pool`, and nothing waits; a
+  `Put` takes a place within the count before a shard's room, so a list never
+  holds more than its count. `FreeListHeld` returns the items and bytes the
+  lists hold, allocating nothing, and `FreeListStats` each list's. connect
+  calls `SetFreeListScale` from `SetMemoryBudget` with its memory target's
+  scale (the target over 64 MiB, at most 1): a 32-MiB iPhone tunnel holds 32
+  packet buffers, 10 large ones (their floor), 32 STREAM frames, 128 sent
+  packets, 32 DATAGRAM buffers and frames and 32 of each window update frame
+  at most.
+- A sent packet's frame slices (`packet_packer.go`,
+  `internal/ackhandler/packet.go`, `sent_packet_handler.go`). The packer
+  composed each 0-RTT and 1-RTT packet's control frames, DATAGRAM and STREAM
+  frames in new slices, which the sent packet then held until it was
+  acknowledged or lost. It now composes them in two slices of its own
+  (`appDataFrames`, `appDataStreamFrames`), reused for each packet, and
+  `SentPacket` copies them into the sent packet's own slices, which a free
+  packet keeps, emptied, for its next use; slices are made with room for four
+  frames (`PacketFramesCap`), a new packet's included. The connection
+  registers a packet, so its frames are copied out, before it composes the
+  next; a coalesced packet holds one 0-RTT or 1-RTT packet at most.
+- The sent packet history's array (`sent_packet_history.go`). As its first
+  packets leave, the history moves the start of its slice forward in its
+  array, so the slice's capacity shrinks until an append grows a new array.
+  `appendPacket` moves the packets back to the array's start instead when they
+  fill at most half of it (`packetsArray`), and a history that empties starts
+  again at the array's start, so a history reuses one array while it holds no
+  more than half as many packets as the array.
+- DATAGRAM payloads in free buffers (`datagram_queue.go`, `connection.go`,
+  `packet_packer.go`, `internal/wire`). A DATAGRAM was copied three times into
+  new slices: `SendDatagram` copied the payload into a new frame to queue it,
+  the frame parser copied a received payload out of the packet, and the
+  receive queue copied it again for `ReceiveDatagram`. Now:
+  - `SendDatagram` copies the payload into a free frame's free buffer
+    (`getDatagramFrame`; buffers hold 1,452 bytes, the largest packet's
+    payload, as a DATAGRAM frame fits in one packet; a larger payload gets a
+    buffer of its own, never kept). The packer gives the frame a handler
+    (`datagramFrameHandler`) that gives it back with its buffer once the
+    packet that carried it is acknowledged or lost, which is as long as the
+    sent packet held the frame before; a frame the packer discards unsent
+    goes back at once (`datagramQueue.Discard`), and one the queue refuses as
+    it closes too. DATAGRAM frames are still never retransmitted.
+  - `FrameParser.ParseDatagramFrame` returns the parser's own frame, reused,
+    whose `Data` is the packet's, as it reuses its ACK frame; the connection
+    handles the frame before it releases the packet.
+  - The receive queue copies the payload, only when it has room for it, into
+    a free buffer once the application has given one back with the added
+    `Conn.ReleaseDatagram`, and into a slice of its length, as before, until
+    then, and keeps its payloads in a ring (`ringbuffer.RingBuffer`) rather
+    than a slice that moved forward and grew again. `ReceiveDatagram`
+    returns that buffer, the application's as every payload was;
+    `ReleaseDatagram` gives it back once the application is done with it,
+    which connect does once it has copied the fragment into its message. A
+    payload never given back is left to the collector, and an application
+    that never gives one back receives slices of its payloads' lengths, as
+    it did; one that does receives payloads with the buffer's capacity,
+    1,452 bytes.
+  - 64 free buffers and 64 free frames are kept (`utils.FreeList`), the same
+    on every platform.
+- Window updates and MTU probes. A connection and its streams made a new
+  MAX_DATA or MAX_STREAM_DATA frame for each window update they sent as data
+  was read, the frame parser a new one for each it received, and the packer a
+  new slice for each MTU probe. Now an update to send comes free
+  (`wire.GetMaxDataFrame`, `wire.GetMaxStreamDataFrame`, 64 of each kept, 8
+  made as the process starts, `FreeList.Prefill`, as a connection sends its
+  first only once a window's worth is read) and goes back once the packet
+  that carried it is acknowledged (the app data ack handler of
+  `retransmission_queue.go`, `wire.PutWindowUpdateFrame`); a lost one is
+  queued again, the same frame, as before. A received one is parsed into the
+  parser's own frame, reused, as the connection keeps none of a window update
+  it handles. An MTU probe is packed in the packer's slice
+  (`appDataFrames`), as the connection registers the probe at once.
+- A socket read and written with no address allocated (`sys_conn_oob.go`,
+  `urnetwork_batch_reader*.go`). An oobConn read its socket with x/net's
+  `ReadBatch`, which parses every packet's sender into a new `net.UDPAddr`,
+  and wrote with `WriteMsgUDP`, which makes a new `syscall.Sockaddr` for
+  every packet: three allocations a packet. A packet conn that isn't itself
+  a batch conn is now read with a reader of its own: on Linux, any such conn,
+  the same `recvmmsg` through its raw conn into the same buffers as x/net,
+  with headers made once, waiting on the socket the same way (`RawConn.Read`)
+  and returning the same errors (`os.NewSyscallError("recvmmsg", …)`); on
+  darwin and freebsd, where x/net reads one message with `recvmsg`, a
+  `*net.UDPConn`, or a wrapper's that it returns as the added
+  `NetUDPConner` (`NetUDPConn() *net.UDPConn`), one message with
+  `ReadMsgUDPAddrPort`; any other conn as before. The sender's address is made as x/net makes it, a
+  4-byte IP for an IPv4 socket address and a 16-byte one otherwise, with the
+  zone named by its interface, and the last sender's is handed on again
+  while packets come from it (a `net.Addr` is never written to). A
+  `*net.UDPConn`, or a `NetUDPConner`'s socket, is written with
+  `WriteMsgUDPAddrPort`, to the address unmapped, which writes to the same
+  socket address `WriteMsgUDP` did on an IPv4 or an IPv6 socket; an address
+  with no IP still goes through `WriteMsgUDP`, and so does any other conn,
+  through its own `WriteMsgUDP`, so a wrapper that names no socket sees its
+  writes as before. A wrapper that only caps its socket's buffer sizes, as
+  connect's carriers' do, names its socket so its packets are read and
+  written directly. A conn that brings its own `ReadBatch` is read as
+  before. One difference on darwin and freebsd: an `EINTR`, which x/net
+  returned as an error that closes the transport, is retried by the net
+  package.
+
+### Tests
+
+`urnetwork_scratch_alloc_test.go`, run with `go test -run
+'^TestUrnetworkScratchAlloc' .` at the repository root: an established client
+and server on a simulated network in a synctest bubble exchange 64 stream
+messages of 4 KiB, each written and read whole under a deadline, and 64
+DATAGRAMs of 500 bytes, each way, after 32 to warm up, with every allocation
+sampled (`runtime.MemProfileRate` 1); each test reads the bytes allocated under
+or by the functions it names, both endpoints counted:
+
+- `TestUrnetworkScratchAllocConnTimer`: nothing under `resetTimer` (1,038
+  bytes a stream message with a new timer for each deadline);
+- `TestUrnetworkScratchAllocStreamDeadlineTimer`: nothing allocated by a
+  stream's Write, Read or Peek themselves (1,130 bytes a stream message with a
+  timer for each call);
+- `TestUrnetworkScratchAllocReceivedStreamFrame`: nothing allocated by
+  `handleStreamFrameImpl` (128 bytes a stream message, a closure for each
+  frame);
+- `TestUrnetworkScratchAllocFreeLists`: nothing allocated under a
+  `sync.Pool` after the collection before the counted messages (206-337
+  bytes a stream message with the pools alone).
+
+- `TestUrnetworkScratchAllocSentPacketFrames`: nothing allocated by the
+  framer's `Append`, the packer's composition, `SentPacket` or the history
+  (258-321 bytes a stream message with new slices);
+- `TestUrnetworkScratchAllocDatagramPayloads`: nothing allocated by
+  `SendDatagram`, the DATAGRAM frame's parse or the receive queue, each
+  payload given back with `ReleaseDatagram` (3,248 bytes a DATAGRAM round
+  trip with three copies, both endpoints).
+
+- `TestUrnetworkScratchAllocWindowUpdates`: nothing allocated for window
+  updates sent and received or for MTU probes (192-224 bytes over the 64
+  messages with new frames).
+
+`urnetwork_batch_reader_test.go` (darwin, linux, freebsd): batches of
+packets written and read between two loopback sockets through oobConns, on
+IPv4 and IPv6 and through a wrapper that names its socket, carry their
+payloads and senders' addresses and allocate nothing once the free buffers
+hold them (24 allocations a batch of eight with x/net's reads and
+`WriteMsgUDP`); a wrapper that names no socket is written through its own
+`WriteMsgUDP`. The oobConn tests of ECN, packet info,
+dual-stack senders and batched reads in `sys_conn_oob_test.go` run through
+the new reader on Linux.
+
+`urnetwork_datagram_buffers_test.go`: until the application gives a payload
+back, payloads are received into slices of their length; after, a received
+payload the application keeps never shares a buffer with one received after
+it, before or after others are given back, and one given back is free again,
+a foreign slice left alone; a sent frame goes back with its buffer once
+acknowledged, lost or
+discarded, and a payload larger than a buffer gets its own, never kept.
+`internal/wire/urnetwork_datagram_frame_test.go`: the parser returns its own
+frame, reused, over the packet's bytes, allocating nothing.
+
+`internal/ackhandler/urnetwork_sent_packet_history_test.go`: packets sent three
+at a time and acknowledged but for two are tracked as before, and the history
+allocates nothing for them once its array holds them (one allocation a step
+without `appendPacket`).
+
+`urnetwork_free_list_scale_test.go`: at a scale of half every list's count
+is half its own or its floor, 100 packet buffers given back leave the list
+holding 32, `FreeListHeld` sums what `FreeListStats` counts, and at 1, or a
+scale out of range, the lists' own counts are back.
+
+`internal/utils/urnetwork_free_list_test.go`: the items put back are got again
+after two collections with none made; the list holds at most its count; a
+miss makes as many again into the list, or its least growth, up to its
+count; eight goroutines getting and putting at once leave a consistent
+count; a registered list's count follows the scale down to its floor and
+back, keeping what it held past a lowered count until Gets take it.

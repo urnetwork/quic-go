@@ -17,6 +17,9 @@ type StreamFrame struct {
 	DataLenPresent bool
 
 	fromPool bool
+	// urnetwork: PutBack as a func value, made once for a pooled frame
+	// (PutBackFunc)
+	putBackFunc func()
 }
 
 func ParseStreamFrame(b []byte, typ FrameType, _ protocol.Version) (*StreamFrame, int, error) {
@@ -188,4 +191,19 @@ func (f *StreamFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 
 func (f *StreamFrame) PutBack() {
 	putStreamFrame(f)
+}
+
+// urnetwork: PutBackFunc returns the callback that puts a received frame back
+// once its data is read: none for a frame not from the pool, whose PutBack
+// does nothing, and for a pooled frame PutBack as a func value made once for
+// the frame, which the pool reuses, so passing it on allocates nothing
+// (URNETWORK.md, "A message's scratch").
+func (f *StreamFrame) PutBackFunc() func() {
+	if !f.fromPool {
+		return nil
+	}
+	if f.putBackFunc == nil {
+		f.putBackFunc = f.PutBack
+	}
+	return f.putBackFunc
 }

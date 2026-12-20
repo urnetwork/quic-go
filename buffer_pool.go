@@ -1,9 +1,10 @@
 package quic
 
 import (
-	"sync"
+	"unsafe"
 
 	"github.com/urnetwork/quic-go/internal/protocol"
+	"github.com/urnetwork/quic-go/internal/utils"
 )
 
 type packetBuffer struct {
@@ -56,37 +57,57 @@ func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(
 
 func (b *packetBuffer) putBack() {
 	if cap(b.Data) == protocol.MaxPacketBufferSize {
-		bufferPool.Put(b)
+		bufferFreeList.Put(b)
 		return
 	}
 	if cap(b.Data) == protocol.MaxLargePacketBufferSize {
-		largeBufferPool.Put(b)
+		largeBufferFreeList.Put(b)
 		return
 	}
 	panic("putPacketBuffer called with packet of wrong size!")
 }
 
-var bufferPool, largeBufferPool sync.Pool
+// urnetwork: free packet buffers are kept across collections, up to a count,
+// in front of a sync.Pool that takes the rest (utils.FreeList, URNETWORK.md,
+// "A message's scratch"): 64 of 1,452 bytes, about 93 KiB, more than a
+// connection's sends, receives and reads in a batch hold at once, and 16
+// large ones of 20 KiB for GSO batches, as many as two connections' send
+// queues hold. A connection that holds any holds a send queue's worth at
+// once, and a socket read in batches a batch's worth, so the first miss
+// makes that many ahead (GrowAtLeast): 16 buffers, and the 10 large ones a
+// send queue, its write and the batch being packed hold.
+const (
+	bufferFreeListCount       = 64
+	bufferFreeListGrowth      = 16
+	largeBufferFreeListCount  = 16
+	largeBufferFreeListGrowth = sendQueueCapacity + 2
+)
+
+var (
+	bufferFreeList = utils.NewFreeList(bufferFreeListCount, func() *packetBuffer {
+		return &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
+	}).GrowAtLeast(bufferFreeListGrowth).Register(
+		"packet buffers",
+		protocol.MaxPacketBufferSize+int(unsafe.Sizeof(packetBuffer{})),
+	)
+	largeBufferFreeList = utils.NewFreeList(largeBufferFreeListCount, func() *packetBuffer {
+		return &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
+	}).GrowAtLeast(largeBufferFreeListGrowth).Register(
+		"large packet buffers",
+		protocol.MaxLargePacketBufferSize+int(unsafe.Sizeof(packetBuffer{})),
+	)
+)
 
 func getPacketBuffer() *packetBuffer {
-	buf := bufferPool.Get().(*packetBuffer)
+	buf := bufferFreeList.Get()
 	buf.refCount = 1
 	buf.Data = buf.Data[:0]
 	return buf
 }
 
 func getLargePacketBuffer() *packetBuffer {
-	buf := largeBufferPool.Get().(*packetBuffer)
+	buf := largeBufferFreeList.Get()
 	buf.refCount = 1
 	buf.Data = buf.Data[:0]
 	return buf
-}
-
-func init() {
-	bufferPool.New = func() any {
-		return &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
-	}
-	largeBufferPool.New = func() any {
-		return &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
-	}
 }

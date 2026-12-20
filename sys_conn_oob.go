@@ -66,6 +66,8 @@ func isECNDisabledUsingEnv() bool {
 
 type oobConn struct {
 	OOBCapablePacketConn
+	// urnetwork: the socket written directly (urnetworkNetUDPConn), or nil
+	udpConn   *net.UDPConn
 	batchConn batchConn
 
 	readPos uint8
@@ -131,6 +133,10 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 	var bc batchConn
 	if ibc, ok := c.(batchConn); ok {
 		bc = ibc
+	} else if reader := newUrnetworkBatchReader(c, rawConn); reader != nil {
+		// urnetwork: read without an allocation for each packet
+		// (urnetwork_batch_reader.go)
+		bc = reader
 	} else {
 		bc = ipv4.NewPacketConn(c)
 	}
@@ -142,6 +148,7 @@ func newConn(c OOBCapablePacketConn, supportsDF bool) (*oobConn, error) {
 	}
 	oobConn := &oobConn{
 		OOBCapablePacketConn: c,
+		udpConn:              urnetworkNetUDPConn(c),
 		batchConn:            bc,
 		messages:             msgs,
 		readPos:              batchSize,
@@ -264,8 +271,33 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 			}
 		}
 	}
+	// urnetwork: a socket written directly writes to the address as a
+	// netip.AddrPort, which needs no syscall.Sockaddr allocated for each
+	// packet (URNETWORK.md, "A message's scratch")
+	if c.udpConn != nil {
+		if udpAddr, ok := addr.(*net.UDPAddr); ok {
+			if addrPort, ok := urnetworkAddrPort(udpAddr); ok {
+				n, _, err := c.udpConn.WriteMsgUDPAddrPort(b, oob, addrPort)
+				return n, err
+			}
+		}
+	}
 	n, _, err := c.WriteMsgUDP(b, oob, addr.(*net.UDPAddr))
 	return n, err
+}
+
+// urnetwork: the address of a UDP address to write to, with an IPv4 one as
+// such: WriteMsgUDP writes to the IPv4 of an IPv4-mapped IPv6 address on an
+// IPv4 socket, and maps an IPv4 address on an IPv6 one, as
+// WriteMsgUDPAddrPort does for an IPv4 address.
+// An address with no IP, which WriteMsgUDP writes to as the unspecified one,
+// isn't one.
+func urnetworkAddrPort(addr *net.UDPAddr) (netip.AddrPort, bool) {
+	ip, ok := netip.AddrFromSlice(addr.IP)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ip.Unmap().WithZone(addr.Zone), uint16(addr.Port)), true
 }
 
 func (c *oobConn) capabilities() connCapabilities {

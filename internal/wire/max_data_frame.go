@@ -11,14 +11,24 @@ type MaxDataFrame struct {
 }
 
 // parseMaxDataFrame parses a MAX_DATA frame
-func parseMaxDataFrame(b []byte, _ protocol.Version) (*MaxDataFrame, int, error) {
+func parseMaxDataFrame(b []byte, v protocol.Version) (*MaxDataFrame, int, error) {
 	frame := &MaxDataFrame{}
+	l, err := parseMaxDataFrameInto(frame, b, v)
+	if err != nil {
+		return nil, 0, err
+	}
+	return frame, l, nil
+}
+
+// urnetwork: parses a MAX_DATA frame into frame (FrameParser's own,
+// URNETWORK.md, "A message's scratch").
+func parseMaxDataFrameInto(frame *MaxDataFrame, b []byte, _ protocol.Version) (int, error) {
 	byteOffset, l, err := quicvarint.Parse(b)
 	if err != nil {
-		return nil, 0, replaceUnexpectedEOF(err)
+		return 0, replaceUnexpectedEOF(err)
 	}
 	frame.MaximumData = protocol.ByteCount(byteOffset)
-	return frame, l, nil
+	return l, nil
 }
 
 func (f *MaxDataFrame) Append(b []byte, _ protocol.Version) ([]byte, error) {

@@ -22,6 +22,11 @@ type FrameParser struct {
 	// To avoid allocating when parsing, keep a single ACK frame struct.
 	// It is used over and over again.
 	ackFrame *AckFrame
+	// urnetwork: and a single DATAGRAM frame (ParseDatagramFrame), and a
+	// single MAX_DATA and MAX_STREAM_DATA frame (ParseLessCommonFrame)
+	datagramFrame      *DatagramFrame
+	maxDataFrame       *MaxDataFrame
+	maxStreamDataFrame *MaxStreamDataFrame
 }
 
 // NewFrameParser creates a new frame parser.
@@ -31,6 +36,9 @@ func NewFrameParser(supportsDatagrams, supportsResetStreamAt, supportsAckFrequen
 		supportsResetStreamAt: supportsResetStreamAt,
 		supportsAckFrequency:  supportsAckFrequency,
 		ackFrame:              &AckFrame{},
+		datagramFrame:         &DatagramFrame{},
+		maxDataFrame:          &MaxDataFrame{},
+		maxStreamDataFrame:    &MaxStreamDataFrame{},
 	}
 }
 
@@ -105,9 +113,16 @@ func (p *FrameParser) ParseAckFrame(frameType FrameType, data []byte, encLevel p
 	return p.ackFrame, l, nil
 }
 
+// urnetwork: ParseDatagramFrame returns the parser's DATAGRAM frame, reused
+// for the next one it parses, and the frame's Data is data's: both are valid
+// until the next DATAGRAM frame is parsed and as long as data is. The
+// connection copies a received payload out as it handles the frame, so
+// parsing it copies nothing (URNETWORK.md, "A message's scratch").
 func (p *FrameParser) ParseDatagramFrame(frameType FrameType, data []byte, v protocol.Version) (*DatagramFrame, int, error) {
-	f, l, err := parseDatagramFrame(data, frameType, v)
+	f := p.datagramFrame
+	l, err := parseDatagramFrameInto(f, data, frameType, v)
 	if err != nil {
+		f.Data = nil
 		return nil, 0, &qerr.TransportError{
 			ErrorCode:    qerr.FrameEncodingError,
 			FrameType:    uint64(frameType),
@@ -136,9 +151,16 @@ func (p *FrameParser) ParseLessCommonFrame(frameType FrameType, data []byte, v p
 	case FrameTypeNewToken:
 		frame, l, err = parseNewTokenFrame(data, v)
 	case FrameTypeMaxData:
-		frame, l, err = parseMaxDataFrame(data, v)
+		// urnetwork: the parser's own frame, reused, as the connection keeps
+		// none of a window update it handles (URNETWORK.md, "A message's
+		// scratch")
+		if l, err = parseMaxDataFrameInto(p.maxDataFrame, data, v); err == nil {
+			frame = p.maxDataFrame
+		}
 	case FrameTypeMaxStreamData:
-		frame, l, err = parseMaxStreamDataFrame(data, v)
+		if l, err = parseMaxStreamDataFrameInto(p.maxStreamDataFrame, data, v); err == nil {
+			frame = p.maxStreamDataFrame
+		}
 	case FrameTypeBidiMaxStreams, FrameTypeUniMaxStreams:
 		frame, l, err = parseMaxStreamsFrame(data, frameType, v)
 	case FrameTypeDataBlocked:

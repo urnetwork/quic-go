@@ -60,6 +60,9 @@ type SendStream struct {
 	writeChan chan struct{}
 	writeOnce chan struct{}
 	deadline  monotime.Time
+	// urnetwork: the timer of a Write that waits under the deadline, kept for
+	// the stream's later Writes (URNETWORK.md, "A message's scratch")
+	deadlineTimer *time.Timer
 
 	flowController *streamFlowController
 }
@@ -231,10 +234,17 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 	s.dataForWriting = p
 
 	var (
-		deadlineTimer  *time.Timer
-		bytesWritten   int
-		notifiedSender bool
+		deadlineTimerArmed bool
+		bytesWritten       int
+		notifiedSender     bool
 	)
+	// urnetwork: the stop of the stream's deadline timer, pending as the call
+	// returns, is counted for the timer census (URNETWORK.md)
+	defer func() {
+		if deadlineTimerArmed {
+			stopCensusTimer(s.deadlineTimer, TimerCensusSiteStreamWriteTimer)
+		}
+	}()
 	for {
 		if s.writeLimited {
 			bytesWritten = len(p) - len(s.dataForWriting)
@@ -273,16 +283,14 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 					s.dataForWriting = nil
 					return false, bytesWritten, errDeadline
 				}
-				if deadlineTimer == nil {
-					deadlineTimer = time.NewTimer(monotime.Until(deadline))
-					// urnetwork: the stop of a pending timer is counted for the
-					// timer census (URNETWORK.md)
-					defer stopCensusTimer(deadlineTimer, TimerCensusSiteStreamWriteTimer)
+				// urnetwork: the stream's timer, made at its first wait; a
+				// Reset is counted for the timer census (URNETWORK.md)
+				if s.deadlineTimer == nil {
+					s.deadlineTimer = time.NewTimer(monotime.Until(deadline))
 				} else {
-					// urnetwork: the Reset is counted for the timer census
-					// (URNETWORK.md)
-					resetCensusTimer(deadlineTimer, monotime.Until(deadline), TimerCensusSiteStreamWriteTimer)
+					resetCensusTimer(s.deadlineTimer, monotime.Until(deadline), TimerCensusSiteStreamWriteTimer)
 				}
+				deadlineTimerArmed = true
 			}
 			if s.dataForWriting == nil || s.shutdownErr != nil || s.resetErr != nil {
 				break
@@ -303,7 +311,7 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		} else {
 			select {
 			case <-s.writeChan:
-			case <-deadlineTimer.C:
+			case <-s.deadlineTimer.C:
 			}
 		}
 		s.mutex.Lock()

@@ -135,6 +135,13 @@ type packetPacker struct {
 	rand                rand.Rand
 
 	numNonAckElicitingAcks int
+
+	// urnetwork: the slices an 0-RTT or 1-RTT packet's frames are composed in
+	// (composeNextPacket), reused for each packet: the connection registers a
+	// packet, and the sent packet handler copies its frames out, before the
+	// next one is composed (URNETWORK.md, "A message's scratch")
+	appDataFrames       []ackhandler.Frame
+	appDataStreamFrames []ackhandler.StreamFrame
 }
 
 var _ packer = &packetPacker{}
@@ -168,6 +175,8 @@ func newPacketPacker(
 		acks:                acks,
 		rand:                *rand.New(rand.NewPCG(binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:]))),
 		pnManager:           packetNumberManager,
+		appDataFrames:       make([]ackhandler.Frame, 0, ackhandler.PacketFramesCap),
+		appDataStreamFrames: make([]ackhandler.StreamFrame, 0, ackhandler.PacketFramesCap),
 	}
 }
 
@@ -643,7 +652,12 @@ func (p *packetPacker) composeNextPacket(
 	hasData := p.framer.HasData()
 	hasRetransmission := p.retransmissionQueue.HasData(protocol.Encryption1RTT)
 
-	var pl payload
+	// urnetwork: composed in the packer's slices, which keep what they grew to
+	pl := payload{frames: p.appDataFrames[:0], streamFrames: p.appDataStreamFrames[:0]}
+	defer func() {
+		p.appDataFrames = pl.frames[:0]
+		p.appDataStreamFrames = pl.streamFrames[:0]
+	}()
 	if ackAllowed {
 		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, !hasRetransmission && !hasData); ack != nil {
 			ack.Truncate(maxPayloadSize, v)
@@ -656,14 +670,17 @@ func (p *packetPacker) composeNextPacket(
 		if f := p.datagramQueue.Peek(); f != nil {
 			size := f.Length(v)
 			if size <= maxPayloadSize-pl.length { // DATAGRAM frame fits
-				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
+				// urnetwork: the handler gives the frame back once the packet is
+				// acknowledged or lost (datagram_queue.go)
+				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f, Handler: datagramFrameHandler{}})
 				pl.length += size
 				p.datagramQueue.Pop()
 			} else if pl.ack == nil {
 				// The DATAGRAM frame doesn't fit, and the packet doesn't contain an ACK.
 				// Discard this frame. There's no point in retrying this in the next packet,
 				// as it's unlikely that the available packet size will increase.
-				p.datagramQueue.Pop()
+				// urnetwork: and give it back (datagram_queue.go)
+				p.datagramQueue.Discard()
 			}
 			// If the DATAGRAM frame was too large and the packet contained an ACK, we'll try to send it out later.
 		}
@@ -796,8 +813,11 @@ func (p *packetPacker) packPTOProbePacket1RTT(maxPacketSize protocol.ByteCount, 
 }
 
 func (p *packetPacker) PackMTUProbePacket(ping ackhandler.Frame, size protocol.ByteCount, v protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
+	// urnetwork: in the packer's slice, which the connection's registering
+	// the probe copies from (appDataFrames)
+	p.appDataFrames = append(p.appDataFrames[:0], ping)
 	pl := payload{
-		frames: []ackhandler.Frame{ping},
+		frames: p.appDataFrames,
 		length: ping.Frame.Length(v),
 	}
 	buffer := getPacketBuffer()

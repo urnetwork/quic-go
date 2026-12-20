@@ -19,9 +19,23 @@ type DatagramFrame struct {
 	Data           []byte
 }
 
-func parseDatagramFrame(b []byte, typ FrameType, _ protocol.Version) (*DatagramFrame, int, error) {
-	startLen := len(b)
+func parseDatagramFrame(b []byte, typ FrameType, v protocol.Version) (*DatagramFrame, int, error) {
 	f := &DatagramFrame{}
+	l, err := parseDatagramFrameInto(f, b, typ, v)
+	if err != nil {
+		return nil, 0, err
+	}
+	f.Data = append([]byte(nil), f.Data...)
+	if f.Data == nil {
+		f.Data = []byte{}
+	}
+	return f, l, nil
+}
+
+// urnetwork: parses a DATAGRAM frame into f, whose Data is then b's
+// (FrameParser.ParseDatagramFrame, URNETWORK.md, "A message's scratch").
+func parseDatagramFrameInto(f *DatagramFrame, b []byte, typ FrameType, _ protocol.Version) (int, error) {
+	startLen := len(b)
 	f.DataLenPresent = uint64(typ)&0x1 > 0
 
 	var length uint64
@@ -30,18 +44,17 @@ func parseDatagramFrame(b []byte, typ FrameType, _ protocol.Version) (*DatagramF
 		var l int
 		length, l, err = quicvarint.Parse(b)
 		if err != nil {
-			return nil, 0, replaceUnexpectedEOF(err)
+			return 0, replaceUnexpectedEOF(err)
 		}
 		b = b[l:]
 		if length > uint64(len(b)) {
-			return nil, 0, io.EOF
+			return 0, io.EOF
 		}
 	} else {
 		length = uint64(len(b))
 	}
-	f.Data = make([]byte, length)
-	copy(f.Data, b)
-	return f, startLen - len(b) + int(length), nil
+	f.Data = b[:length:length]
+	return startLen - len(b) + int(length), nil
 }
 
 func (f *DatagramFrame) Append(b []byte, _ protocol.Version) ([]byte, error) {

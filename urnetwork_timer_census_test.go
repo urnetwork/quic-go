@@ -234,37 +234,52 @@ func TestUrnetworkTimerCensusDoesNotCountAFiredStreamWriteTimer(t *testing.T) {
 	})
 }
 
-// resetTimer records a stop when it replaces a pending timer, and nothing when
-// it keeps the timer for an unchanged deadline or replaces one that fired. It
-// never moves a timer, so it records no Reset.
-func TestUrnetworkTimerCensusCountsTheConnTimerStops(t *testing.T) {
+// resetTimer records a Reset when it moves a timer that may still be in a heap:
+// the active one when every timer of the set is in use for a later deadline,
+// or a parked one whose time passed. A kept timer, a re-armed one that fired
+// and a new one record nothing.
+func TestUrnetworkTimerCensusCountsTheConnTimerResets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		recorder := recordUrnetworkTimerCensus(t, 1)
 		c := &Conn{}
-		c.timerDeadline = monotime.Now().Add(time.Second)
-		c.timer = time.NewTimer(monotime.Until(c.timerDeadline))
-		c.timerPending = true
+		now := monotime.Now()
+		c.timers.start(now.Add(5 * time.Second))
 
-		// the same deadline keeps the pending timer
-		c.resetTimer(c.timerDeadline)
+		// the same or a later deadline keeps the pending timer
+		c.resetTimer(now.Add(5 * time.Second))
+		c.resetTimer(now.Add(6 * time.Second))
 		require.Empty(t, recorder.bubbledAt(TimerCensusSiteConnTimer))
 
-		// another deadline stops the pending timer
-		c.resetTimer(monotime.Now().Add(2 * time.Second))
+		// earlier deadlines arm new timers while the set has room
+		for i := 1; i < connLoopTimerCount; i += 1 {
+			c.resetTimer(now.Add(time.Duration(connLoopTimerCount-i) * 100 * time.Millisecond))
+		}
+		require.Empty(t, recorder.bubbledAt(TimerCensusSiteConnTimer))
+
+		// one before them all moves the active timer
+		c.resetTimer(now.Add(50 * time.Millisecond))
 		require.Equal(t,
-			[]urnetworkTimerCensusRecord{urnetworkTimerCensusStop(TimerCensusSiteConnTimer)},
+			[]urnetworkTimerCensusRecord{urnetworkTimerCensusReset(TimerCensusSiteConnTimer, 50*time.Millisecond)},
 			recorder.bubbledAt(TimerCensusSiteConnTimer),
 		)
 
-		// a timer that fired is replaced without a stop
-		<-c.timer.C
-		c.timerPending = false
-		c.resetTimer(c.timerDeadline)
+		// a timer that fired is re-armed without a record
+		<-c.timers.C()
+		require.True(t, c.timers.fired())
+		c.resetTimer(monotime.Now().Add(20 * time.Second))
+		require.Len(t, recorder.bubbledAt(TimerCensusSiteConnTimer), 1)
+
+		// a parked timer whose time passed is armed again, recorded
+		time.Sleep(time.Second)
+		c.resetTimer(monotime.Now().Add(10 * time.Millisecond))
 		require.Equal(t,
-			[]urnetworkTimerCensusRecord{urnetworkTimerCensusStop(TimerCensusSiteConnTimer)},
+			[]urnetworkTimerCensusRecord{
+				urnetworkTimerCensusReset(TimerCensusSiteConnTimer, 50*time.Millisecond),
+				urnetworkTimerCensusReset(TimerCensusSiteConnTimer, 10*time.Millisecond),
+			},
 			recorder.bubbledAt(TimerCensusSiteConnTimer),
 		)
-		c.timer.Stop()
+		c.timers.stop()
 	})
 }
 

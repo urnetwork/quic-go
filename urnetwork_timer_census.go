@@ -36,9 +36,11 @@ const (
 	// TimerCensusSiteStreamWriteTimer is the timer of a stream Write that
 	// waits under a write deadline.
 	TimerCensusSiteStreamWriteTimer
-	// TimerCensusSiteConnTimer is a connection's run loop timer. resetTimer
-	// stops a pending timer and arms a new one for a new deadline, and never
-	// moves a pending timer, so it counts only stops.
+	// TimerCensusSiteConnTimer is a connection's run loop timers. resetTimer
+	// keeps a timer armed at or before the loop's deadline, re-arms one that
+	// fired, and counts only the Reset of a timer that may still be in a heap:
+	// the active one moved when every timer is in use, or a parked one re-armed
+	// once its time passed.
 	TimerCensusSiteConnTimer
 	// TimerCensusSiteHTTP3IdleTimer is an http3 server connection's idle
 	// timer, stopped when a request stream starts and reset when the
