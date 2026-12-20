@@ -24,10 +24,14 @@ const (
 var (
 	maxDataFrameFreeList = utils.NewFreeList(windowUpdateFrameFreeListCount, func() *MaxDataFrame {
 		return &MaxDataFrame{}
-	}).Prefill(windowUpdateFrameFreeListPrefill).Register("MAX_DATA frames", int(unsafe.Sizeof(MaxDataFrame{})))
+	}).Prefill(windowUpdateFrameFreeListPrefill).Register("MAX_DATA frames", func(*MaxDataFrame) int64 { return maxDataFrameByteCount })
 	maxStreamDataFrameFreeList = utils.NewFreeList(windowUpdateFrameFreeListCount, func() *MaxStreamDataFrame {
 		return &MaxStreamDataFrame{}
-	}).Prefill(windowUpdateFrameFreeListPrefill).Register("MAX_STREAM_DATA frames", int(unsafe.Sizeof(MaxStreamDataFrame{})))
+	}).Prefill(windowUpdateFrameFreeListPrefill).Register("MAX_STREAM_DATA frames", func(*MaxStreamDataFrame) int64 { return maxStreamDataFrameByteCount })
+
+	// the heap a frame retains
+	maxDataFrameByteCount       = utils.AllocatedByteCount(int(unsafe.Sizeof(MaxDataFrame{})))
+	maxStreamDataFrameByteCount = utils.AllocatedByteCount(int(unsafe.Sizeof(MaxStreamDataFrame{})))
 )
 
 // GetMaxDataFrame returns a free MAX_DATA frame for maximumData.

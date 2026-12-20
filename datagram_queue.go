@@ -217,10 +217,15 @@ const (
 var (
 	datagramBufferFreeList = utils.NewFreeList(datagramBufferFreeListCount, func() *datagramBuffer {
 		return new(datagramBuffer)
-	}).Register("DATAGRAM buffers", len(datagramBuffer{}))
+	}).Register("DATAGRAM buffers", func(*datagramBuffer) int64 { return datagramBufferByteCount })
 	datagramFrameFreeList = utils.NewFreeList(datagramFrameFreeListCount, func() *wire.DatagramFrame {
 		return &wire.DatagramFrame{}
-	}).Register("DATAGRAM frames", int(unsafe.Sizeof(wire.DatagramFrame{})))
+	}).Register("DATAGRAM frames", func(*wire.DatagramFrame) int64 { return datagramFrameByteCount })
+
+	// the heap a buffer and a frame retain, a free frame holding no buffer
+	// (putDatagramFrame)
+	datagramBufferByteCount = utils.AllocatedByteCount(len(datagramBuffer{}))
+	datagramFrameByteCount  = utils.AllocatedByteCount(int(unsafe.Sizeof(wire.DatagramFrame{})))
 )
 
 // A buffer of n bytes for a DATAGRAM payload, free when one holds n.

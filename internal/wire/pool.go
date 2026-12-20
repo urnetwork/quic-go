@@ -13,12 +13,26 @@ import (
 // more than a connection's sends and receives of a few streams hold at once.
 const streamFrameFreeListCount = 64
 
-var pool = utils.NewFreeList(streamFrameFreeListCount, func() *StreamFrame {
-	return &StreamFrame{
-		Data:     make([]byte, 0, protocol.MaxPacketBufferSize),
-		fromPool: true,
-	}
-}).Register("STREAM frames", protocol.MaxPacketBufferSize+int(unsafe.Sizeof(StreamFrame{})))
+var (
+	pool = utils.NewFreeList(streamFrameFreeListCount, func() *StreamFrame {
+		return &StreamFrame{
+			Data:     make([]byte, 0, protocol.MaxPacketBufferSize),
+			fromPool: true,
+		}
+	}).Register("STREAM frames", func(f *StreamFrame) int64 {
+		if f.putBackFunc == nil {
+			return pooledStreamFrameByteCount
+		}
+		return pooledStreamFrameByteCount + putBackFuncByteCount
+	})
+
+	// the heap a pooled frame retains, its buffer's, never grown
+	// (putStreamFrame), and its own, and its callback's once it was received
+	// (PutBackFunc): a func value with its receiver
+	pooledStreamFrameByteCount = utils.AllocatedByteCount(protocol.MaxPacketBufferSize) +
+		utils.AllocatedByteCount(int(unsafe.Sizeof(StreamFrame{})))
+	putBackFuncByteCount = utils.AllocatedByteCount(int(2 * unsafe.Sizeof(uintptr(0))))
+)
 
 func GetStreamFrame() *StreamFrame {
 	f := pool.Get()

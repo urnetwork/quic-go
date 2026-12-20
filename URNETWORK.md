@@ -46,7 +46,8 @@ with:
     `internal/wire/urnetwork_window_update_pool.go`, in `receive_stream.go`,
     `connection.go`, `retransmission_queue.go`, `packet_packer.go`,
     `internal/wire/frame_parser.go`, `max_data_frame.go` and
-    `max_stream_data_frame.go`, with `FreeList.Prefill`;
+    `max_stream_data_frame.go`, with `FreeList.Prefill`, and copied for qlog
+    in `connection_logging.go`;
     a socket read and written with no address allocated, the added
     `urnetwork_batch_reader.go`, `urnetwork_batch_reader_linux.go` and
     `urnetwork_batch_reader_other.go`, in `sys_conn_oob.go`;
@@ -754,8 +755,8 @@ stood: the run loop's timers (see the run loop timer above), then:
 - Free list counts sized from the memory budget (`urnetwork_free_list_scale.go`,
   `internal/utils/urnetwork_free_list.go`). The owner's rule is that every
   scratch allocation is bounded and counted, sized from the memory budget, the
-  same rule on every platform. Each list registers its name and the bytes an
-  item holds (`Register`); `SetFreeListScale(scale)` sets every registered
+  same rule on every platform. Each list registers its name and the heap an
+  item retains (`Register`); `SetFreeListScale(scale)` sets every registered
   list's count to its own times the scale, rounded, and no fewer than its
   floor: four items, its least growth or what it prefilled, whichever is
   most, so a connection's steady working set still fits. A scale outside
@@ -763,8 +764,14 @@ stood: the run loop's timers (see the run loop timer above), then:
   A list's count is atomic: one lowered holds what it held until Gets take
   it, a `Put` beyond it goes to the list's `sync.Pool`, and nothing waits; a
   `Put` takes a place within the count before a shard's room, so a list never
-  holds more than its count. `FreeListHeld` returns the items and bytes the
-  lists hold, allocating nothing, and `FreeListStats` each list's. connect
+  holds more than its count. `FreeListHeld` returns the items the lists hold
+  and the heap they retain, allocating nothing, and `FreeListStats` each
+  list's: each item counts at the allocator's size classes
+  (`AllocatedByteCount`, 1,536 bytes for a 1,452-byte buffer) and as large as
+  it is when it enters the list, so a sent packet counts with the frame slices
+  it grew, and a STREAM frame with its callback once it was received. What a
+  list's `sync.Pool` holds beyond its count is the collector's, and not in
+  it. connect
   calls `SetFreeListScale` from `SetMemoryBudget` with its memory target's
   scale (the target over 64 MiB, at most 1): a 32-MiB iPhone tunnel holds 32
   packet buffers, 10 large ones (their floor), 32 STREAM frames, 128 sent
@@ -775,7 +782,9 @@ stood: the run loop's timers (see the run loop timer above), then:
   composed each 0-RTT and 1-RTT packet's control frames, DATAGRAM and STREAM
   frames in new slices, which the sent packet then held until it was
   acknowledged or lost. It now composes them in two slices of its own
-  (`appDataFrames`, `appDataStreamFrames`), reused for each packet, and
+  (`appDataFrames`, `appDataStreamFrames`), reused for each packet, which
+  composing the next one first empties (`dropAppDataFrames`), so they keep no
+  acknowledged packet's streams reachable, and
   `SentPacket` copies them into the sent packet's own slices, which a free
   packet keeps, emptied, for its next use; slices are made with room for four
   frames (`PacketFramesCap`), a new packet's included. The connection
@@ -830,7 +839,9 @@ stood: the run loop's timers (see the run loop timer above), then:
   `retransmission_queue.go`, `wire.PutWindowUpdateFrame`); a lost one is
   queued again, the same frame, as before. A received one is parsed into the
   parser's own frame, reused, as the connection keeps none of a window update
-  it handles. An MTU probe is packed in the packer's slice
+  it handles. A qlog event holds a copy of either (`toQlogFrame`), as it does
+  of an ACK frame: a recorder may encode it later, in its own goroutine
+  (`qlogwriter.FileSeq`). An MTU probe is packed in the packer's slice
   (`appDataFrames`), as the connection registers the probe at once.
 - A socket read and written with no address allocated (`sys_conn_oob.go`,
   `urnetwork_batch_reader*.go`). An oobConn read its socket with x/net's
@@ -894,6 +905,17 @@ or by the functions it names, both endpoints counted:
   updates sent and received or for MTU probes (192-224 bytes over the 64
   messages with new frames).
 
+`urnetwork_packer_frames_test.go`: eight streams whose frames left in one
+packet are unreachable once they are closed and acknowledged, the connection
+open, and composing an ACK-only packet, nothing, or an MTU probe drops the
+frames of the packet before.
+
+`urnetwork_qlog_window_updates_test.go`: two window updates of a kind in one
+received packet are logged each with its own values, a sent one's event keeps
+its values once the packet is acknowledged, and a `FileSeq` encoding in its
+own goroutine writes each packet's values while later packets are parsed, with
+no race under `-race`.
+
 `urnetwork_batch_reader_test.go` (darwin, linux, freebsd): batches of
 packets written and read between two loopback sockets through oobConns, on
 IPv4 and IPv6 and through a wrapper that names its socket, carry their
@@ -921,12 +943,18 @@ without `appendPacket`).
 
 `urnetwork_free_list_scale_test.go`: at a scale of half every list's count
 is half its own or its floor, 100 packet buffers given back leave the list
-holding 32, `FreeListHeld` sums what `FreeListStats` counts, and at 1, or a
+holding 32, `FreeListHeld` sums what `FreeListStats` reports, and at 1, or a
 scale out of range, the lists' own counts are back.
+
+`urnetwork_free_list_held_test.go`: in a fresh process, each list filled to
+its count reports the live heap it retains, sent packets with slices as they are
+made and grown.
 
 `internal/utils/urnetwork_free_list_test.go`: the items put back are got again
 after two collections with none made; the list holds at most its count; a
 miss makes as many again into the list, or its least growth, up to its
 count; eight goroutines getting and putting at once leave a consistent
 count; a registered list's count follows the scale down to its floor and
-back, keeping what it held past a lowered count until Gets take it.
+back, keeping what it held past a lowered count until Gets take it; a
+registered list counts the bytes of items of different sizes as they enter and
+leave it.

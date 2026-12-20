@@ -3,6 +3,7 @@ package utils
 import (
 	"math"
 	mathrand "math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -50,10 +51,14 @@ type FreeList[T any] struct {
 	minGrow int64
 	// the items Prefill made
 	prefilled int64
-	// the list's name and the bytes of an item, once it is registered
+	// the list's name and the heap an item retains, once it is registered
 	// (Register)
 	name          string
-	itemByteCount int64
+	itemByteCount func(item *T) int64
+	// the heap the shards' items retain, once it is registered: an item's is
+	// added as it enters a shard and taken as it leaves, under the shard's
+	// lock, so never below zero
+	byteCount atomic.Int64
 }
 
 const freeListShardCount = 4
@@ -103,6 +108,9 @@ func (l *FreeList[T]) Get() *T {
 					shard.items[n-1] = nil
 					shard.items = shard.items[:n-1]
 					l.count.Add(-1)
+					if l.itemByteCount != nil {
+						l.byteCount.Add(-l.itemByteCount(item))
+					}
 					shard.stateLock.Unlock()
 					return item
 				}
@@ -162,6 +170,9 @@ func (l *FreeList[T]) tryPut(item *T) bool {
 				shard.stateLock.Lock()
 			}
 			if len(shard.items) < cap(shard.items) {
+				if l.itemByteCount != nil {
+					l.byteCount.Add(l.itemByteCount(item))
+				}
 				shard.items = append(shard.items, item)
 				shard.stateLock.Unlock()
 				return true
@@ -205,15 +216,25 @@ func (l *FreeList[T]) MaxCount() int {
 	return int(l.maxCount.Load())
 }
 
-// Register names the list and the bytes one of its items holds, and puts it
+// Register names the list and the heap one of its items retains, and puts it
 // in the process's lists, which SetFreeListScale sizes and FreeListHeld and
-// FreeListStats count. A list is registered once, after GrowAtLeast and
-// Prefill. Returns the list.
-func (l *FreeList[T]) Register(name string, itemByteCount int) *FreeList[T] {
+// FreeListStats count. itemByteCount reads an item as it enters the list and
+// again as it leaves, with a lock held, when nothing else uses it: it returns
+// what the allocator gave for the item and all that it alone keeps, with what
+// it grew in use (AllocatedByteCount), the same both times, and allocates
+// nothing. A list is registered once, after GrowAtLeast and Prefill, before
+// any other use. Returns the list.
+func (l *FreeList[T]) Register(name string, itemByteCount func(item *T) int64) *FreeList[T] {
 	freeListRegistry.stateLock.Lock()
 	defer freeListRegistry.stateLock.Unlock()
 	l.name = name
-	l.itemByteCount = int64(itemByteCount)
+	l.itemByteCount = itemByteCount
+	// what it prefilled
+	for i := range l.shards {
+		for _, item := range l.shards[i].items {
+			l.byteCount.Add(itemByteCount(item))
+		}
+	}
 	l.applyScale(freeListRegistry.scaleWithLock())
 	freeListRegistry.lists = append(freeListRegistry.lists, l)
 	return l
@@ -232,15 +253,22 @@ func (l *FreeList[T]) applyScale(scale float64) {
 }
 
 func (l *FreeList[T]) stat() FreeListStat {
-	count := l.count.Load()
 	return FreeListStat{
-		Name:          l.name,
-		Count:         int(count),
-		MaxCount:      int(l.maxCount.Load()),
-		DefaultCount:  int(l.defaultCount),
-		ItemByteCount: l.itemByteCount,
-		ByteCount:     count * l.itemByteCount,
+		Name:         l.name,
+		Count:        int(l.count.Load()),
+		MaxCount:     int(l.maxCount.Load()),
+		DefaultCount: int(l.defaultCount),
+		ByteCount:    l.byteCount.Load(),
 	}
+}
+
+// AllocatedByteCount returns the heap the allocator takes for an object of
+// byteCount bytes without pointers, its size class, which an object with
+// pointers of up to 512 bytes takes too. It allocates one to learn it, so call
+// it once for a size, and not for each item.
+func AllocatedByteCount(byteCount int) int64 {
+	// a nil slice grown to n bytes takes the size class for n
+	return int64(cap(slices.Grow([]byte(nil), byteCount)))
 }
 
 // A registered free list (FreeList.Register).
@@ -269,14 +297,13 @@ func (self *freeListRegistryState) scaleWithLock() float64 {
 // FreeListStat is what one registered free list holds.
 type FreeListStat struct {
 	Name string
-	// the items it holds now, and their bytes
+	// the items it holds now, and the heap they retain: the allocator's size
+	// classes for what each item keeps, with what it grew in use
 	Count     int
 	ByteCount int64
 	// the items it holds at most, at the process's scale and at scale 1
 	MaxCount     int
 	DefaultCount int
-	// the bytes one item holds
-	ItemByteCount int64
 }
 
 // SetFreeListScale sets the process's free list scale: each registered list
@@ -304,8 +331,8 @@ func FreeListScale() float64 {
 	return freeListRegistry.scaleWithLock()
 }
 
-// FreeListHeld returns the items the registered free lists hold now, and
-// their bytes, allocating nothing.
+// FreeListHeld returns the items the registered free lists hold now, and the
+// heap they retain (FreeListStat.ByteCount), allocating nothing.
 func FreeListHeld() (count int, byteCount int64) {
 	freeListRegistry.stateLock.Lock()
 	defer freeListRegistry.stateLock.Unlock()

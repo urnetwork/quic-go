@@ -139,7 +139,8 @@ type packetPacker struct {
 	// urnetwork: the slices an 0-RTT or 1-RTT packet's frames are composed in
 	// (composeNextPacket), reused for each packet: the connection registers a
 	// packet, and the sent packet handler copies its frames out, before the
-	// next one is composed (URNETWORK.md, "A message's scratch")
+	// next one is composed, which first drops them (dropAppDataFrames;
+	// URNETWORK.md, "A message's scratch")
 	appDataFrames       []ackhandler.Frame
 	appDataStreamFrames []ackhandler.StreamFrame
 }
@@ -635,12 +636,26 @@ func (p *packetPacker) maybeGetAppDataPacket(
 	return pl
 }
 
+// urnetwork: drops the frames of the packet composed before from the packer's
+// slices, whole, as a packet with fewer frames leaves the rest of them in
+// place: a STREAM frame's handler is its stream, which would stay reachable
+// after it is closed and acknowledged, until a packet with as many frames or
+// the connection's end. The caller of a composed packet still reads its frames
+// from the slices, so it is the next one that drops them; the connection
+// composes again as it handles the packet's acknowledgement, and before it
+// waits with nothing to send.
+func (p *packetPacker) dropAppDataFrames() {
+	clear(p.appDataFrames[:cap(p.appDataFrames)])
+	clear(p.appDataStreamFrames[:cap(p.appDataStreamFrames)])
+}
+
 func (p *packetPacker) composeNextPacket(
 	maxPayloadSize protocol.ByteCount,
 	onlyAck, ackAllowed bool,
 	now monotime.Time,
 	v protocol.Version,
 ) payload {
+	p.dropAppDataFrames()
 	if onlyAck {
 		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, true); ack != nil {
 			ack.Truncate(maxPayloadSize, v)
@@ -815,6 +830,7 @@ func (p *packetPacker) packPTOProbePacket1RTT(maxPacketSize protocol.ByteCount, 
 func (p *packetPacker) PackMTUProbePacket(ping ackhandler.Frame, size protocol.ByteCount, v protocol.Version) (shortHeaderPacket, *packetBuffer, error) {
 	// urnetwork: in the packer's slice, which the connection's registering
 	// the probe copies from (appDataFrames)
+	p.dropAppDataFrames()
 	p.appDataFrames = append(p.appDataFrames[:0], ping)
 	pl := payload{
 		frames: p.appDataFrames,
