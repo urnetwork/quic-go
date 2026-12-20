@@ -158,7 +158,7 @@ func TestUrnetworkFreeListFollowsTheScale(t *testing.T) {
 		SetFreeListScale(1)
 	})
 	l, _ := newFreeListTestList(64)
-	l.GrowAtLeast(12).Register("test items", 10)
+	l.GrowAtLeast(12).Register("test items", func(*freeListTestItem) int64 { return 10 })
 	require.Equal(t, 64, l.MaxCount())
 	for range 64 {
 		l.Put(&freeListTestItem{})
@@ -195,4 +195,41 @@ func TestUrnetworkFreeListFollowsTheScale(t *testing.T) {
 		}
 	}
 	require.True(t, found)
+}
+
+// A registered list counts the bytes each item it holds retains, its own
+// prefilled ones too, as items of different sizes enter and leave it, several
+// goroutines at once.
+func TestUrnetworkFreeListCountsWhatEachItemRetains(t *testing.T) {
+	type item struct{ byteCount int64 }
+	l := NewFreeList(16, func() *item { return &item{byteCount: 3} }).Prefill(5).Register(
+		"items of their own sizes", func(i *item) int64 { return i.byteCount })
+	held := func() int64 {
+		// the last registered, as an earlier run of the test left its own
+		stats := FreeListStats()
+		stat := stats[len(stats)-1]
+		require.Equal(t, "items of their own sizes", stat.Name)
+		return stat.ByteCount
+	}
+	require.Equal(t, int64(5*3), held())
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 1000 {
+				// each grows in use, as a sent packet's frame slices do
+				taken := l.Get()
+				taken.byteCount = max(taken.byteCount, int64(i%100))
+				l.Put(taken)
+			}
+		})
+	}
+	wg.Wait()
+	byteCount := held()
+	var want int64
+	for 0 < l.Count() {
+		want += l.Get().byteCount
+	}
+	require.Equal(t, want, byteCount)
+	require.Zero(t, held())
 }

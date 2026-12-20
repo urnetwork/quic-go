@@ -1,6 +1,7 @@
 package ackhandler
 
 import (
+	"slices"
 	"unsafe"
 
 	"github.com/urnetwork/quic-go/internal/monotime"
@@ -43,8 +44,8 @@ const PacketFramesCap = 4
 
 // urnetwork: free packets are kept across collections, up to a count, in
 // front of a sync.Pool that takes the rest (utils.FreeList, URNETWORK.md, "A
-// message's scratch"): 256, about 76 KiB with their slices, as many as a
-// connection has in flight on a fast path.
+// message's scratch"): 256, about 76 KiB with their slices as they are made,
+// as many as a connection has in flight on a fast path.
 const packetFreeListCount = 256
 
 var packetPool = utils.NewFreeList(packetFreeListCount, func() *packet {
@@ -53,10 +54,28 @@ var packetPool = utils.NewFreeList(packetFreeListCount, func() *packet {
 		StreamFrames: make([]StreamFrame, 0, PacketFramesCap),
 		Frames:       make([]Frame, 0, PacketFramesCap),
 	}
-}).Register(
-	"sent packets",
-	int(unsafe.Sizeof(packet{})+PacketFramesCap*(unsafe.Sizeof(Frame{})+unsafe.Sizeof(StreamFrame{}))),
-)
+}).Register("sent packets", (*packet).retainedByteCount)
+
+var packetByteCount = utils.AllocatedByteCount(int(unsafe.Sizeof(packet{})))
+
+// urnetwork: the heap a free packet retains: its own and its slices', as large
+// as they grew. A slice's capacity fills its size class (emptyPacketFrames), to
+// within a frame.
+func (p *packet) retainedByteCount() int64 {
+	return packetByteCount +
+		int64(cap(p.Frames))*int64(unsafe.Sizeof(Frame{})) +
+		int64(cap(p.StreamFrames))*int64(unsafe.Sizeof(StreamFrame{}))
+}
+
+// urnetwork: a packet's slice of frames, emptied, with room for count frames:
+// its own when it has that room, or a new one that fills the allocator's size
+// class for them.
+func emptyPacketFrames[T any](frames []T, count int) []T {
+	if count <= cap(frames) {
+		return frames[:0]
+	}
+	return slices.Grow([]T(nil), max(count, PacketFramesCap))
+}
 
 func getPacket() *packet {
 	p := packetPool.Get()

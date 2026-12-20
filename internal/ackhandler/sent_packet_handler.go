@@ -288,15 +288,9 @@ func (h *sentPacketHandler) SentPacket(
 	// keeps, so the packer composes the next packet in the same slices; one
 	// that must grow is made with room for a few frames (URNETWORK.md, "A
 	// message's scratch")
-	if cap(p.Frames) < len(frames) {
-		p.Frames = make([]Frame, 0, max(len(frames), PacketFramesCap))
-	}
-	p.Frames = append(p.Frames, frames...)
+	p.Frames = append(emptyPacketFrames(p.Frames, len(frames)), frames...)
 	p.LargestAcked = largestAcked
-	if cap(p.StreamFrames) < len(streamFrames) {
-		p.StreamFrames = make([]StreamFrame, 0, max(len(streamFrames), PacketFramesCap))
-	}
-	p.StreamFrames = append(p.StreamFrames, streamFrames...)
+	p.StreamFrames = append(emptyPacketFrames(p.StreamFrames, len(streamFrames)), streamFrames...)
 	p.IsPathMTUProbePacket = isPathMTUProbePacket
 	p.isPathProbePacket = isPathProbePacket
 	isAckEliciting := p.IsAckEliciting()

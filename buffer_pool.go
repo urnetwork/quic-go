@@ -88,14 +88,20 @@ var (
 		return &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
 	}).GrowAtLeast(bufferFreeListGrowth).Register(
 		"packet buffers",
-		protocol.MaxPacketBufferSize+int(unsafe.Sizeof(packetBuffer{})),
+		func(*packetBuffer) int64 { return bufferByteCount },
 	)
 	largeBufferFreeList = utils.NewFreeList(largeBufferFreeListCount, func() *packetBuffer {
 		return &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
 	}).GrowAtLeast(largeBufferFreeListGrowth).Register(
 		"large packet buffers",
-		protocol.MaxLargePacketBufferSize+int(unsafe.Sizeof(packetBuffer{})),
+		func(*packetBuffer) int64 { return largeBufferByteCount },
 	)
+
+	// the heap a buffer retains: its data's, never grown (putBack), and its own
+	bufferByteCount      = utils.AllocatedByteCount(protocol.MaxPacketBufferSize) + packetBufferByteCount
+	largeBufferByteCount = utils.AllocatedByteCount(protocol.MaxLargePacketBufferSize) + packetBufferByteCount
+
+	packetBufferByteCount = utils.AllocatedByteCount(int(unsafe.Sizeof(packetBuffer{})))
 )
 
 func getPacketBuffer() *packetBuffer {

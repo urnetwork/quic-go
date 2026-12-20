@@ -8,8 +8,8 @@ import "github.com/urnetwork/quic-go/internal/utils"
 // from its memory budget (URNETWORK.md, "A message's scratch").
 
 // FreeListStat is what one of quic-go's free lists holds: its name, the items
-// it holds now and their bytes, the items it holds at most at the process's
-// scale and at scale 1, and the bytes one item holds.
+// it holds now and the heap they retain, and the items it holds at most at the
+// process's scale and at scale 1.
 type FreeListStat = utils.FreeListStat
 
 // SetFreeListScale sets the scale of quic-go's free lists for the process:
@@ -28,8 +28,10 @@ func FreeListScale() float64 {
 	return utils.FreeListScale()
 }
 
-// FreeListHeld returns the items quic-go's free lists hold now and their
-// bytes, allocating nothing, for a process that counts what it retains.
+// FreeListHeld returns the items quic-go's free lists hold now and the heap
+// they retain, allocating nothing, for a process that counts what it retains:
+// each item at the allocator's size classes, with what it grew in use, as a
+// sent packet's frame slices do.
 func FreeListHeld() (count int, byteCount int64) {
 	return utils.FreeListHeld()
 }

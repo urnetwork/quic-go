@@ -64,12 +64,12 @@ func TestUrnetworkFreeListScaleBoundsWhatTheListsHold(t *testing.T) {
 	var statCount int
 	var statByteCount int64
 	for _, stat := range FreeListStats() {
-		require.Equal(t, int64(stat.Count)*stat.ItemByteCount, stat.ByteCount, stat.Name)
 		statCount += stat.Count
 		statByteCount += stat.ByteCount
 	}
 	require.Equal(t, statCount, count)
 	require.Equal(t, statByteCount, byteCount)
+	// the 32 buffers, at least
 	require.LessOrEqual(t, int64(32*1452), byteCount)
 
 	// back at 1, the lists' own counts, and a scale out of range is 1
