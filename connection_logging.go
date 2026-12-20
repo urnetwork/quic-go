@@ -41,6 +41,15 @@ func toQlogFrame(frame wire.Frame) qlog.Frame {
 				Length: int64(len(f.Data)),
 			},
 		}
+	// urnetwork: copied, as a recorder may keep the event and encode it later,
+	// in its own goroutine, while the connection reuses these frames: a
+	// received one is the parser's own, for the next one it parses, and a sent
+	// one is zeroed and handed out again once acknowledged (URNETWORK.md, "A
+	// message's scratch")
+	case *wire.MaxDataFrame:
+		return qlog.Frame{Frame: &qlog.MaxDataFrame{MaximumData: f.MaximumData}}
+	case *wire.MaxStreamDataFrame:
+		return qlog.Frame{Frame: &qlog.MaxStreamDataFrame{StreamID: f.StreamID, MaximumStreamData: f.MaximumStreamData}}
 	default:
 		return qlog.Frame{Frame: frame}
 	}

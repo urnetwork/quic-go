@@ -46,7 +46,8 @@ with:
     `internal/wire/urnetwork_window_update_pool.go`, in `receive_stream.go`,
     `connection.go`, `retransmission_queue.go`, `packet_packer.go`,
     `internal/wire/frame_parser.go`, `max_data_frame.go` and
-    `max_stream_data_frame.go`, with `FreeList.Prefill`;
+    `max_stream_data_frame.go`, with `FreeList.Prefill`, and copied for qlog
+    in `connection_logging.go`;
     a socket read and written with no address allocated, the added
     `urnetwork_batch_reader.go`, `urnetwork_batch_reader_linux.go` and
     `urnetwork_batch_reader_other.go`, in `sys_conn_oob.go`;
@@ -830,7 +831,9 @@ stood: the run loop's timers (see the run loop timer above), then:
   `retransmission_queue.go`, `wire.PutWindowUpdateFrame`); a lost one is
   queued again, the same frame, as before. A received one is parsed into the
   parser's own frame, reused, as the connection keeps none of a window update
-  it handles. An MTU probe is packed in the packer's slice
+  it handles. A qlog event holds a copy of either (`toQlogFrame`), as it does
+  of an ACK frame: a recorder may encode it later, in its own goroutine
+  (`qlogwriter.FileSeq`). An MTU probe is packed in the packer's slice
   (`appDataFrames`), as the connection registers the probe at once.
 - A socket read and written with no address allocated (`sys_conn_oob.go`,
   `urnetwork_batch_reader*.go`). An oobConn read its socket with x/net's
@@ -893,6 +896,12 @@ or by the functions it names, both endpoints counted:
 - `TestUrnetworkScratchAllocWindowUpdates`: nothing allocated for window
   updates sent and received or for MTU probes (192-224 bytes over the 64
   messages with new frames).
+
+`urnetwork_qlog_window_updates_test.go`: two window updates of a kind in one
+received packet are logged each with its own values, a sent one's event keeps
+its values once the packet is acknowledged, and a `FileSeq` encoding in its
+own goroutine writes each packet's values while later packets are parsed, with
+no race under `-race`.
 
 `urnetwork_batch_reader_test.go` (darwin, linux, freebsd): batches of
 packets written and read between two loopback sockets through oobConns, on
