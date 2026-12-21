@@ -3,7 +3,6 @@ package utils
 import (
 	"math"
 	mathrand "math/rand/v2"
-	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -260,15 +259,6 @@ func (l *FreeList[T]) stat() FreeListStat {
 		DefaultCount: int(l.defaultCount),
 		ByteCount:    l.byteCount.Load(),
 	}
-}
-
-// AllocatedByteCount returns the heap the allocator takes for an object of
-// byteCount bytes without pointers, its size class, which an object with
-// pointers of up to 512 bytes takes too. It allocates one to learn it, so call
-// it once for a size, and not for each item.
-func AllocatedByteCount(byteCount int) int64 {
-	// a nil slice grown to n bytes takes the size class for n
-	return int64(cap(slices.Grow([]byte(nil), byteCount)))
 }
 
 // A registered free list (FreeList.Register).
