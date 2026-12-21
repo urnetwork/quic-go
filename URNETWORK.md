@@ -54,7 +54,8 @@ with:
     free list counts sized from the process's memory budget, the added
     `urnetwork_free_list_scale.go` (`SetFreeListScale`, `FreeListHeld`,
     `FreeListStats`), in `internal/utils/urnetwork_free_list.go` and each
-    list's `Register`;
+    list's `Register`, their items' heap from a copy of the runtime's size
+    classes, the added `internal/utils/urnetwork_size_classes.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -771,7 +772,12 @@ stood: the run loop's timers (see the run loop timer above), then:
   it is when it enters the list, so a sent packet counts with the frame slices
   it grew, and a STREAM frame with its callback once it was received. What a
   list's `sync.Pool` holds beyond its count is the collector's, and not in
-  it. connect
+  it. The lists' item sizes are package variables, set as the process
+  starts from a copy of the runtime's size classes
+  (`internal/utils/urnetwork_size_classes.go`), allocating nothing: init
+  memory is spent before the ios network extension does anything, and
+  learning each size by allocating one took 25,344 bytes of quic-go's inits,
+  20 KiB of it for a large packet buffer. connect
   calls `SetFreeListScale` from `SetMemoryBudget` with its memory target's
   scale (the target over 64 MiB, at most 1): a 32-MiB iPhone tunnel holds 32
   packet buffers, 10 large ones (their floor), 32 STREAM frames, 128 sent
@@ -958,3 +964,16 @@ count; a registered list's count follows the scale down to its floor and
 back, keeping what it held past a lowered count until Gets take it; a
 registered list counts the bytes of items of different sizes as they enter and
 leave it.
+
+`internal/utils/urnetwork_size_classes_test.go`: `AllocatedByteCount`
+allocates nothing (one allocation of the size for each call when it learned
+a size class by allocating it), and gives what the runtime allocates for
+every size through 64 KiB, which takes every size class, and at page
+boundaries through 4 MiB, so a toolchain whose size classes differ from the
+copy fails.
+
+`urnetwork_init_allocation_test.go`: the inits of the quic-go packages the
+ios network extension links, built as the sdk builds the extension's for its
+init budget (`TestIosExtensionInitAllocationBudget`) and run with
+`GODEBUG=inittrace=1`, stay within their budgets, the root package's 3,984
+bytes among them (27,600 when the lists learned their sizes by allocating).
