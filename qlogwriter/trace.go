@@ -2,6 +2,7 @@ package qlogwriter
 
 import (
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/urnetwork/quic-go/internal/protocol"
@@ -15,27 +16,38 @@ type ConnectionID = protocol.ConnectionID
 // -ldflags="-X github.com/urnetwork/quic-go/qlogwriter.quicGoVersion=foobar"
 var quicGoVersion = "(devel)"
 
-func init() {
-	if quicGoVersion != "(devel)" { // variable set by ldflags
-		return
-	}
-	info, ok := debug.ReadBuildInfo()
-	if !ok { // no build info available. This happens when quic-go is not used as a library.
-		return
-	}
-	for _, d := range info.Deps {
-		if d.Path == "github.com/urnetwork/quic-go" {
-			quicGoVersion = d.Version
-			if d.Replace != nil {
-				if len(d.Replace.Version) > 0 {
-					quicGoVersion = d.Version
-				} else {
-					quicGoVersion += " (replaced)"
-				}
-			}
-			break
+// urnetwork: the version is read from the build info for the first trace
+// header, not at init. The read parses the whole module list: 13,848 bytes of
+// the ios network extension's init memory, which is spent before the
+// extension does anything, and nothing there writes a trace header (connect
+// records quic-go's events in a Trace of its own).
+var quicGoVersionOnce sync.Once
+
+// Returns quic-go's version, read from the build info once.
+func codeVersion() string {
+	quicGoVersionOnce.Do(func() {
+		if quicGoVersion != "(devel)" { // variable set by ldflags
+			return
 		}
-	}
+		info, ok := debug.ReadBuildInfo()
+		if !ok { // no build info available. This happens when quic-go is not used as a library.
+			return
+		}
+		for _, d := range info.Deps {
+			if d.Path == "github.com/urnetwork/quic-go" {
+				quicGoVersion = d.Version
+				if d.Replace != nil {
+					if len(d.Replace.Version) > 0 {
+						quicGoVersion = d.Version
+					} else {
+						quicGoVersion += " (replaced)"
+					}
+				}
+				break
+			}
+		}
+	})
+	return quicGoVersion
 }
 
 type encoderHelper struct {
@@ -67,7 +79,7 @@ func (l traceHeader) Encode(enc *jsontext.Encoder) error {
 	h.WriteToken(jsontext.String("title"))
 	h.WriteToken(jsontext.String("quic-go qlog"))
 	h.WriteToken(jsontext.String("code_version"))
-	h.WriteToken(jsontext.String(quicGoVersion))
+	h.WriteToken(jsontext.String(codeVersion()))
 
 	h.WriteToken(jsontext.String("trace"))
 	// trace

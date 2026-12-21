@@ -26,7 +26,8 @@ import (
 // every run). An init's bytes are the same from run to run up to its maps'
 // growth, so a budget exceeded is an init that grew: make the new value lazy
 // or allocation free rather than raise the budget, or raise it on purpose
-// with the measurement in the commit.
+// with the measurement in the commit. A package held to nothing may have no
+// line: the trace leaves out a package with nothing to initialize.
 var urnetworkInitByteBudgets = map[string]int64{
 	// 3,984 bytes; 27,600 while the free lists learned the heap of their
 	// items by allocating one of each size (utils.AllocatedByteCount)
@@ -37,15 +38,17 @@ var urnetworkInitByteBudgets = map[string]int64{
 	"github.com/urnetwork/quic-go/internal/ackhandler": 2624,
 	// 2,560 bytes
 	"github.com/urnetwork/quic-go/internal/handshake": 2624,
-	// 1,864 bytes, its read of the build info, which lists more modules in
-	// the extension: 13,848 bytes there
-	"github.com/urnetwork/quic-go/qlogwriter": 1920,
+	// nothing, so no line; 1,864 bytes while it read the build info at init,
+	// which lists more modules in the extension: 13,848 bytes there
+	"github.com/urnetwork/quic-go/qlogwriter": 0,
 }
 
 // The budget of all the quic-go packages' inits together, the ones above
-// included: 14,664 to 14,712 bytes when it was set, internal/protocol's 144
-// to 192 as its first crypto/rand read goes; 40,008 before.
-const urnetworkQuicInitByteBudget = 15 * 1024
+// included: 12,800 to 12,848 bytes when it was set, internal/protocol's 144
+// to 192 as its first crypto/rand read goes; 14,664 to 14,712 while qlogwriter
+// read the build info, 40,008 while the free lists learned their items' heap
+// by allocating.
+const urnetworkQuicInitByteBudget = 13 * 1024
 
 // One line of the runtime's init trace.
 var urnetworkInitTraceLinePattern = regexp.MustCompile(`^init (\S+) @\S+ ms, \S+ ms clock, (\d+) bytes, (\d+) allocs$`)
@@ -101,7 +104,7 @@ func TestUrnetworkInitAllocationBudget(t *testing.T) {
 	}
 	for packagePath, budget := range urnetworkInitByteBudgets {
 		byteCount, ok := initByteCounts[packagePath]
-		if !ok {
+		if !ok && budget != 0 {
 			t.Errorf("the init trace has no line for %s:\n%s", packagePath, trace.String())
 			continue
 		}

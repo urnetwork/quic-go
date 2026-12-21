@@ -56,6 +56,8 @@ with:
     `FreeListStats`), in `internal/utils/urnetwork_free_list.go` and each
     list's `Register`, their items' heap from a copy of the runtime's size
     classes, the added `internal/utils/urnetwork_size_classes.go`;
+  - the qlog code version read for the first trace header, not at init, in
+    `qlogwriter/trace.go`;
 - its own module path. Every internal import names
   `github.com/urnetwork/quic-go`, as do the mockgen directives, the lint
   config, the fuzzing and interop scripts and the qlog version lookup in
@@ -977,3 +979,20 @@ ios network extension links, built as the sdk builds the extension's for its
 init budget (`TestIosExtensionInitAllocationBudget`) and run with
 `GODEBUG=inittrace=1`, stay within their budgets, the root package's 3,984
 bytes among them (27,600 when the lists learned their sizes by allocating).
+
+## The qlog code version
+
+A qlog trace header names quic-go's version (`code_version`), and upstream
+read it from the build info in `qlogwriter`'s init. The read parses the whole
+module list: 13,848 bytes of the ios network extension's init memory, which is
+spent before the extension does anything, and nothing there writes a trace
+header (connect records quic-go's events in a `Trace` of its own). The
+version is now read once, for the first header (`codeVersion`); a version set
+with `-ldflags -X` is kept as before, and a header names the same version.
+
+### Tests
+
+`urnetwork_init_allocation_test.go` holds `qlogwriter`'s init to nothing: it
+has no line in the init trace, and had one of 1,864 bytes in the test's
+program, whose build info lists fewer modules than the extension's. The
+upstream `TestTraceMetadata` reads the headers.
