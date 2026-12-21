@@ -141,7 +141,7 @@ func testMITMInjectRandomPackets(t *testing.T, direction quicproxy.Direction) {
 		return false
 	}
 
-	runMITMTest(t, serverTransport, clientTransport, rtt, dropCallback)
+	runMITMTest(t, serverTransport, clientTransport, rtt, scaleDuration(time.Second), dropCallback)
 }
 
 func testMITMDuplicatePackets(t *testing.T, direction quicproxy.Direction) {
@@ -161,8 +161,18 @@ func testMITMDuplicatePackets(t *testing.T, direction quicproxy.Direction) {
 		return false
 	}
 
-	runMITMTest(t, serverTransport, clientTransport, rtt, dropCallback)
+	runMITMTest(t, serverTransport, clientTransport, rtt, scaleDuration(time.Second), dropCallback)
 }
+
+// mitmCorruptHandshakeTimeout bounds the handshake of the corrupt packets tests: the dial, the
+// accept and the first stream on each side. They lose a quarter of the long header packets sent
+// in one direction, and the handshake often gets past a loss only when a probe timeout fires.
+// The timeouts double for each one that fires in a row (200 ms before the first RTT sample, then
+// 400, 800, 1600 ms), so a few losses in a row take the handshake past 1 s, the deadline of the
+// other MITM tests and of upstream's version of these tests, which failed on it in 1 to 3 of 100
+// runs towards the client. The slowest of 1,200 handshakes measured here took 4.2 s. A handshake
+// that the corruption breaks still fails the dial.
+const mitmCorruptHandshakeTimeout = 10 * time.Second
 
 func testMITMCorruptPackets(t *testing.T, direction quicproxy.Direction) {
 	serverTransport, clientTransport := getTransportsForMITMTest(t)
@@ -193,12 +203,12 @@ func testMITMCorruptPackets(t *testing.T, direction quicproxy.Direction) {
 		return true
 	}
 
-	runMITMTest(t, serverTransport, clientTransport, rtt, dropCallback)
+	runMITMTest(t, serverTransport, clientTransport, rtt, scaleDuration(mitmCorruptHandshakeTimeout), dropCallback)
 	t.Logf("corrupted %d packets", numCorrupted.Load())
 	require.NotZero(t, int(numCorrupted.Load()))
 }
 
-func runMITMTest(t *testing.T, serverTr, clientTr *quic.Transport, rtt time.Duration, dropCb quicproxy.DropCallback) {
+func runMITMTest(t *testing.T, serverTr, clientTr *quic.Transport, rtt, handshakeTimeout time.Duration, dropCb quicproxy.DropCallback) {
 	ln, err := serverTr.Listen(getTLSConfig(), getQuicConfig(nil))
 	require.NoError(t, err)
 	defer ln.Close()
@@ -212,7 +222,7 @@ func runMITMTest(t *testing.T, serverTr, clientTr *quic.Transport, rtt time.Dura
 	require.NoError(t, proxy.Start())
 	defer proxy.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), handshakeTimeout)
 	defer cancel()
 	conn, err := clientTr.Dial(ctx, proxy.LocalAddr(), getTLSClientConfig(), getQuicConfig(nil))
 	require.NoError(t, err)
