@@ -198,7 +198,8 @@ func (c *noRoomTestConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 
 // A client connected to a server over a simulated network, with the timeouts of
 // a platform transport, the client's socket and the server's connection.
-func noRoomTestDial(t *testing.T) (*Conn, *noRoomTestConn, *Conn) {
+// noRoomHook, when set, is the client's.
+func noRoomTestDial(t *testing.T, noRoomHook func()) (*Conn, *noRoomTestConn, *Conn) {
 	t.Helper()
 	clientAddr := &net.UDPAddr{IP: net.IPv4(1, 0, 0, 1), Port: 9001}
 	serverAddr := &net.UDPAddr{IP: net.IPv4(1, 0, 0, 2), Port: 9002}
@@ -218,7 +219,9 @@ func noRoomTestDial(t *testing.T) (*Conn, *noRoomTestConn, *Conn) {
 	t.Cleanup(func() { listener.Close() })
 	clientTransport := &Transport{Conn: clientConn}
 	t.Cleanup(func() { clientTransport.Close() })
-	client, err := clientTransport.Dial(t.Context(), serverAddr, clientTls, config)
+	clientConfig := config.Clone()
+	clientConfig.SendNoRoomHook = noRoomHook
+	client, err := clientTransport.Dial(t.Context(), serverAddr, clientTls, clientConfig)
 	require.NoError(t, err)
 	t.Cleanup(func() { client.CloseWithError(0, "") })
 	server, err := listener.Accept(t.Context())
@@ -231,7 +234,7 @@ func noRoomTestDial(t *testing.T) (*Conn, *noRoomTestConn, *Conn) {
 // what was lost in it.
 func TestUrnetworkConnectionOutlivesAFullQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		client, clientConn, server := noRoomTestDial(t)
+		client, clientConn, server := noRoomTestDial(t, nil)
 		message := make([]byte, 64*1024)
 		for i := range message {
 			message[i] = byte(i)
@@ -255,9 +258,9 @@ func TestUrnetworkConnectionOutlivesAFullQueue(t *testing.T) {
 
 // A connection outlives a queue that is full for most of the limit, and then
 // delivers what was lost in it.
-func TestUrnetworkConnectionOutlivesAQueueFullForNineSeconds(t *testing.T) {
+func TestUrnetworkConnectionOutlivesAQueueFullAlmostToTheLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		client, clientConn, server := noRoomTestDial(t)
+		client, clientConn, server := noRoomTestDial(t, nil)
 		time.Sleep(time.Second)
 		message := make([]byte, 64*1024)
 		for i := range message {
@@ -286,14 +289,16 @@ func TestUrnetworkConnectionOutlivesAQueueFullForNineSeconds(t *testing.T) {
 // A queue that stays full ends the connection at the limit, with the first
 // refusal's error, although the peer, which hears nothing, goes on sending. The
 // writes until then are loss recovery's probes, the keepalives and the
-// acknowledgements, not a loop.
+// acknowledgements, not a loop. The connection's hook hears of each.
 func TestUrnetworkConnectionEndsOnAQueueThatStaysFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		client, clientConn, _ := noRoomTestDial(t)
+		var hookCalls atomic.Int64
+		client, clientConn, _ := noRoomTestDial(t, func() { hookCalls.Add(1) })
 		// the handshake's last acknowledgements
 		time.Sleep(time.Second)
 		stream, err := client.OpenUniStream()
 		require.NoError(t, err)
+		require.Zero(t, hookCalls.Load())
 		startReceived := clientConn.received.Load()
 		clientConn.refuse.Store(1 << 40)
 		started := time.Now()
@@ -309,8 +314,9 @@ func TestUrnetworkConnectionEndsOnAQueueThatStaysFull(t *testing.T) {
 		require.InDelta(t, sendNoRoomLimit.Seconds(), elapsed.Seconds(), 0.1)
 		// the initial window of 32 packets, two for each probe timeout, which is
 		// at least the 35 ms of the round trip and the peer's acknowledgement
-		// delay and doubles, so 8 of them, one for each keepalive period of 5 s,
-		// one for each packet that came, and the last try
-		require.LessOrEqual(t, refused, 32+2*8+2+received+1)
+		// delay and doubles, so 7 of them, a keepalive and the one after the
+		// peer's, one for each packet that came, and the last try
+		require.LessOrEqual(t, refused, 32+2*7+2+received+1)
+		require.Equal(t, refused, hookCalls.Load())
 	})
 }

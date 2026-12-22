@@ -27,6 +27,8 @@ type sendQueue struct {
 	runStopped  chan struct{} // runStopped when the run loop returns
 	available   chan struct{}
 	conn        sendConn
+	// urnetwork: told of each packet the system has no room for, nil for none
+	noRoomHook func()
 }
 
 var _ sender = &sendQueue{}
@@ -78,7 +80,7 @@ func (h *sendQueue) Run() error {
 	defer close(h.runStopped)
 	var shouldClose bool
 	// urnetwork: the packets the system has no room for
-	var noRoom sendNoRoom
+	noRoom := sendNoRoom{hook: h.noRoomHook}
 	defer noRoom.end()
 	for {
 		if shouldClose && len(h.queue) == 0 {

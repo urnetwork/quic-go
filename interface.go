@@ -201,6 +201,12 @@ type Config struct {
 	// building qlog events. It is called as Tracer is, with the same
 	// arguments; a nil hook follows nothing (URNETWORK.md).
 	SendFlightHook func(ctx context.Context, isClient bool, connID ConnectionID) SendFlightHook
+	// SendNoRoomHook is called for each packet of a connection that the system
+	// refused because it had no room for it at that moment, which the
+	// connection takes as lost (URNETWORK.md). It is called on the goroutine
+	// that writes the connection's packets, so it must not block, and must not
+	// close the connection. Connections that share the config share the hook.
+	SendNoRoomHook func()
 }
 
 // ClientInfo contains information about an incoming connection attempt.
