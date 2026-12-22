@@ -537,17 +537,24 @@ an error. Upstream ends the connection on every write error but EMSGSIZE, so a
 queue that was full for a moment in an upload closed the connection. The send
 queue now takes a write refused for want of room as a lost packet
 (`isSendNoRoomErr`): loss recovery sends it again, and congestion control slows
-down. Every other error still ends the connection at once. A queue that stays
-full ends it by its idle timeout, with only the probes of loss recovery written
-until then. `SendNoRoomCount` counts these packets for the process.
+down. Every other error still ends the connection at once. A queue that
+stays full for 10 s ends it too (`sendNoRoomLimit`), with the error of the first
+refusal: its idle timeout counts from the last packet that came, and the peer
+goes on sending until its own, so without the limit an upload stood still for up
+to 47 s with 20 s on both ends. A packet that gets through starts the limit
+anew, and at the limit the first refused packet is written once more, so a
+connection that has nothing else to send isn't ended for a queue that is free
+again. `SendNoRoomCount` counts these packets for the process.
 
 ### Tests
 
-`urnetwork_send_no_room_test.go`: the send queue goes on after the two errors
-and counts them, and ends on eleven others; a connection over a simulated
-network outlives three refused writes in an upload and delivers all of it; and
-one whose every write is refused ends by its idle timeout, with its writes
-counted.
+`urnetwork_send_no_room_test.go`, on a fake clock: the send queue goes on after
+the two errors and counts them, and ends on eleven others; it ends at the limit
+with the first error, starts the limit anew after a packet that gets through, and
+outlives a lone refused packet. A connection over a simulated network outlives
+three refused writes in an upload, and a queue that is full for 9 s, and
+delivers all of it; one whose every write is refused ends at the limit, with its
+writes counted.
 
 ## A census of timer changes
 

@@ -1,10 +1,28 @@
 package quic
 
 import (
+	"bytes"
 	"errors"
 	"sync/atomic"
 	"syscall"
+	"time"
+
+	"github.com/urnetwork/quic-go/internal/protocol"
 )
+
+// sendNoRoomLimit is how long the system may refuse every packet of a
+// connection for want of room before the connection ends, with the error of the
+// first. It ends at once on any other error, and a queue that stays full is no
+// better: the peer goes on sending into the connection, so the idle timeout,
+// which counts from the last packet that came, may be more than twice as far
+// away, and only a new dial helps.
+//
+// A slow link is not what the limit finds. Its queue is full, but it moves: at
+// 64 kbit/s a full packet leaves every 160 ms, 60 of them within the limit, and
+// one of them that makes room for one of this connection's starts it anew. A
+// mobile link that stands still for a few seconds, between two cells, fits in
+// it too. It is as long as connect lets a write on a stream block.
+const sendNoRoomLimit = 10 * time.Second
 
 // The packets of this process that the system had no room for
 // (SendNoRoomCount).
@@ -24,4 +42,58 @@ func SendNoRoomCount() uint64 {
 // without an error. 10055 is winsock's WSAENOBUFS; no other system returns it.
 func isSendNoRoomErr(err error) bool {
 	return errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.Errno(10055))
+}
+
+// sendNoRoom is a send queue's run of packets that the system had no room for,
+// from the first one refused to the next one that gets through. The zero value
+// is no run. It keeps the first packet: a connection may have nothing else to
+// send until the limit, and that packet, tried once more, then tells whether the
+// queue is still full. Only the send queue's Run uses it.
+type sendNoRoom struct {
+	// fires at the limit of the run, nil outside of one
+	limit <-chan time.Time
+	timer *time.Timer
+	// the first refusal's error, and a copy of its packet
+	err     error
+	data    []byte
+	gsoSize uint16
+	ecn     protocol.ECN
+}
+
+// refused counts a refused packet, and begins the run with it if there is none.
+func (r *sendNoRoom) refused(err error, e queueEntry) {
+	sendNoRoomCount.Add(1)
+	if r.limit != nil {
+		return
+	}
+	r.err = err
+	// the queue releases the packet's buffer
+	r.data, r.gsoSize, r.ecn = bytes.Clone(e.buf.Data), e.gsoSize, e.ecn
+	r.timer = time.NewTimer(sendNoRoomLimit)
+	r.limit = r.timer.C
+}
+
+// tryAgain writes the first packet once more at the limit. The run is over if it
+// gets through, and the connection if it doesn't: the error is the first
+// refusal's then, or the write's own if that is another one.
+func (r *sendNoRoom) tryAgain(conn sendConn) error {
+	err := conn.Write(r.data, r.gsoSize, r.ecn)
+	if err != nil && !isSendMsgSizeErr(err) {
+		if isSendNoRoomErr(err) {
+			sendNoRoomCount.Add(1)
+			return r.err
+		}
+		return err
+	}
+	r.end()
+	return nil
+}
+
+// end ends the run: a packet got through, or the queue ends.
+func (r *sendNoRoom) end() {
+	if r.limit == nil {
+		return
+	}
+	r.timer.Stop()
+	*r = sendNoRoom{}
 }

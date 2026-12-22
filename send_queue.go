@@ -77,6 +77,9 @@ func (h *sendQueue) Available() <-chan struct{} {
 func (h *sendQueue) Run() error {
 	defer close(h.runStopped)
 	var shouldClose bool
+	// urnetwork: the packets the system has no room for
+	var noRoom sendNoRoom
+	defer noRoom.end()
 	for {
 		if shouldClose && len(h.queue) == 0 {
 			return nil
@@ -86,6 +89,10 @@ func (h *sendQueue) Run() error {
 			h.closeCalled = nil // prevent this case from being selected again
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
+		case <-noRoom.limit:
+			if err := noRoom.tryAgain(h.conn); err != nil {
+				return err
+			}
 		case e := <-h.queue:
 			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
 				// This additional check enables:
@@ -94,10 +101,12 @@ func (h *sendQueue) Run() error {
 				// 3. Eventual detection of loss PingFrame.
 				if isSendNoRoomErr(err) {
 					// urnetwork: the packet is lost, and the connection goes on
-					sendNoRoomCount.Add(1)
+					noRoom.refused(err, e)
 				} else if !isSendMsgSizeErr(err) {
 					return err
 				}
+			} else {
+				noRoom.end()
 			}
 			e.buf.Release()
 			select {
