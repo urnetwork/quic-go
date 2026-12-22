@@ -23,6 +23,7 @@ with:
   - a CONNECTION_CLOSE from a canceled dial, in `transport.go`;
   - a packet the system has no room for, the added
     `urnetwork_send_no_room.go`, in `send_queue.go`;
+  - a Write that waits at Close, in `send_stream.go`;
   - a census of timer changes, the added `urnetwork_timer_census.go`, with
     its counts in `receive_stream.go`, `send_stream.go`, `connection.go` and
     `http3/server_conn.go`;
@@ -81,6 +82,7 @@ The tests of the changes are the added `urnetwork_conn_timer_test.go`,
 `urnetwork_handshake_trace_test.go`,
 `urnetwork_canceled_dial_close_test.go`, `urnetwork_timer_census_test.go`,
 `urnetwork_send_flight_hook_test.go`, `urnetwork_send_no_room_test.go`,
+`urnetwork_waiting_write_test.go`,
 `http3/urnetwork_graceful_goaway_test.go`,
 `http3/urnetwork_read_header_timeout_test.go` and
 `http3/urnetwork_timer_census_test.go`; `go test -run
@@ -563,6 +565,28 @@ The tests inject the error. It is from the systems' documentation and code, not
 from the field: 24 s of writes to loopback on macOS, 4.2 million packets with
 three sizes of the socket's send buffer, never got it, and no interface's queue
 was filled. `SendNoRoomCount` tells whether it happens.
+
+## A Write that waits at Close
+
+A stream's `Close` must not be called beside its `Write`. Where it is, a Write
+still waiting at Close was not woken by the end of the connection, because
+upstream stores the connection's error only for a stream that wasn't closed. The
+end of the connection now ends such a Write too, with its error
+(`closeForShutdown` in `send_stream.go`), and gives back the frames the stream
+still held, as it does for a stream that wasn't closed. A Close beside a Write
+is still wrong: until the connection ends, the Write goes on waiting, and the
+stream's end follows the Write's data.
+
+### Tests
+
+`urnetwork_waiting_write_test.go`: a Write that waits after Close, before and
+after a part of it was sent, returns the connection's error; the stream's
+frames, one lost and queued to be sent again and one not sent yet, go back to
+the free list once each, the frame in flight doesn't, and the stream touches
+none of them afterwards, which the race detector checks; and connections over a
+simulated network that lose packets end at twelve moments beside such Writes,
+every Write returns, and what later connections send in those frames arrives
+intact.
 
 ## A census of timer changes
 

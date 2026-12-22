@@ -799,7 +799,8 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
 func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
-	if s.shutdownErr == nil && !s.finishedWriting {
+	// urnetwork: also after Close, for a Write that still waits (URNETWORK.md)
+	if s.shutdownErr == nil && (!s.finishedWriting || s.dataForWriting != nil) {
 		s.shutdownErr = err
 		s.returnFramesToPool()
 	}
