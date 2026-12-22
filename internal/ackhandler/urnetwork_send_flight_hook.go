@@ -2,19 +2,15 @@ package ackhandler
 
 // The loss recovery calls of a connection's send flight hook
 // (quic.SendFlightHook, which has these methods among its own; URNETWORK.md).
-// The sent packet handler makes each where it records the qlog event of the
-// same name, in the same order, whether or not it has a recorder, and builds
-// no event for it.
+// The sent packet handler makes each as a packet stops owning its frames,
+// before it hands them on, and builds no event for it.
 type SendFlightHook interface {
 	// an ack-eliciting 1-RTT packet declared lost by the reordering or the
-	// time threshold (packet_lost)
+	// time threshold, where qlog records packet_lost
 	LostPacket(packetNumber int64)
-	// loss_timer_updated; ptoExpired when the 1-RTT probe timeout expired
-	LossTimerUpdated(ptoExpired bool)
-	// pto_count_updated
-	PTOCountUpdated(ptoCount uint32)
-	// metrics_updated: the packets in flight when they changed, else 0
-	MetricsUpdated(packetsInFlight int)
+	// an outstanding 1-RTT packet a probe timeout (QueueProbePacket) or a path
+	// migration (MigratedPath) took the frames of; qlog records neither
+	MovedPacket(packetNumber int64)
 }
 
 // Hands h the connection's send flight hook. Called on the connection's run

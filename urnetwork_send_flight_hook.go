@@ -22,19 +22,17 @@ import (
 // builds no qlog event.
 //
 // The hook is called where qlog records the events it mirrors, in the same
-// order, with what those events carry that the send flight reads, so a hook
-// and a trace of the same connection hear its loss recovery at the same
-// points:
+// order, with what those events carry that the send flight reads:
 //   - SentPacket: packet_sent of a 1-RTT packet, before its loss recovery
 //     registers it;
 //   - ReceivedPacket: packet_received of a 1-RTT packet, once its frames are
 //     handled;
 //   - LostPacket: packet_lost of a 1-RTT packet;
-//   - LossTimerUpdated: loss_timer_updated;
-//   - PTOCountUpdated: pto_count_updated;
-//   - MetricsUpdated: metrics_updated;
 //   - MTUUpdated: mtu_updated;
 //   - Closed: connection_closed.
+//
+// MovedPacket has no qlog event: qlog does not record that a probe timeout or
+// a path migration took a packet's frames.
 //
 // Its calls are made on the connection's run loop, one at a time. They must
 // not block, and must not call a method of the connection that waits for the
@@ -51,19 +49,15 @@ type SendFlightHook interface {
 	// closes.
 	ReceivedPacket(packet *SendFlightPacket)
 	// loss recovery declared an ack-eliciting 1-RTT packet lost, by the
-	// reordering or the time threshold. A probe timeout's or a path
-	// migration's move of a packet's frames to retransmission is not
-	// reported, as qlog reports neither.
+	// reordering or the time threshold. Its STREAM and control frames are
+	// queued for retransmission, its DATAGRAM frames dropped.
 	LostPacket(packetNumber int64)
-	// the loss detection timer was set, cancelled or expired; ptoExpired when
-	// what expired was the probe timeout of the 1-RTT packet number space
-	LossTimerUpdated(ptoExpired bool)
-	PTOCountUpdated(ptoCount uint32)
-	// one of loss recovery's metrics changed (RTTs, the congestion window,
-	// the bytes or the packets in flight). packetsInFlight is the count of
-	// outstanding packets of every packet number space when it changed since
-	// the previous update, and 0 when it did not.
-	MetricsUpdated(packetsInFlight int)
+	// a probe timeout or a path migration took an outstanding 1-RTT packet's
+	// frames, as LostPacket does, though the packet may still arrive. A probe
+	// timeout moves packets, oldest first, until a probe has something to
+	// send, so it can move several for one probe, and a probe can hold none of
+	// their frames.
+	MovedPacket(packetNumber int64)
 	// path MTU discovery found a larger MTU
 	MTUUpdated(mtu int)
 	// the connection closed, unless it is recreated (version negotiation, a

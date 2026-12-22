@@ -111,16 +111,8 @@ func (self *sendFlightHookTestHook) LostPacket(packetNumber int64) {
 	self.log.add(true, fmt.Sprintf("lost %d", packetNumber))
 }
 
-func (self *sendFlightHookTestHook) LossTimerUpdated(ptoExpired bool) {
-	self.log.add(true, fmt.Sprintf("timer %t", ptoExpired))
-}
-
-func (self *sendFlightHookTestHook) PTOCountUpdated(ptoCount uint32) {
-	self.log.add(true, fmt.Sprintf("pto count %d", ptoCount))
-}
-
-func (self *sendFlightHookTestHook) MetricsUpdated(packetsInFlight int) {
-	self.log.add(true, fmt.Sprintf("metrics %d", packetsInFlight))
+func (self *sendFlightHookTestHook) MovedPacket(packetNumber int64) {
+	self.log.add(true, fmt.Sprintf("moved %d", packetNumber))
 }
 
 func (self *sendFlightHookTestHook) MTUUpdated(mtu int) {
@@ -212,14 +204,6 @@ func (self *sendFlightHookTestTrace) RecordEvent(event qlogwriter.Event) {
 		if e.Header.PacketType == qlog.PacketType1RTT {
 			self.log.add(false, fmt.Sprintf("lost %d", e.Header.PacketNumber))
 		}
-	case qlog.LossTimerUpdated:
-		ptoExpired := e.Type == qlog.LossTimerUpdateTypeExpired && e.TimerType == qlog.TimerTypePTO &&
-			qlog.EncryptionLevelToPacketType(e.EncLevel) == qlog.PacketType1RTT
-		self.log.add(false, fmt.Sprintf("timer %t", ptoExpired))
-	case qlog.PTOCountUpdated:
-		self.log.add(false, fmt.Sprintf("pto count %d", e.PTOCount))
-	case qlog.MetricsUpdated:
-		self.log.add(false, fmt.Sprintf("metrics %d", e.PacketsInFlight))
 	case qlog.MTUUpdated:
 		self.log.add(false, fmt.Sprintf("mtu %d", e.Value))
 	case qlog.ConnectionClosed:
@@ -228,11 +212,14 @@ func (self *sendFlightHookTestTrace) RecordEvent(event qlogwriter.Event) {
 }
 
 // Requires that each event the trace kept is followed at once by the hook's
-// call for it, and every hook call follows its event: the hook heard what
-// qlog recorded, at the same points.
+// call for it, and every hook call follows its event, but for the packets
+// moved, which qlog doesn't record: the hook heard what qlog recorded, at the
+// same points.
 func requireSendFlightHookMirrorsQlog(t *testing.T, name string, log *sendFlightHookTestLog) {
 	t.Helper()
-	entries := log.snapshot()
+	entries := slices.DeleteFunc(log.snapshot(), func(entry sendFlightHookTestEntry) bool {
+		return entry.hook && strings.HasPrefix(entry.call, "moved ")
+	})
 	require.NotEmpty(t, entries, name)
 	require.Zero(t, len(entries)%2, "%s: %d entries", name, len(entries))
 	for i := 0; i < len(entries); i += 2 {
@@ -295,8 +282,8 @@ func (self *sendFlightHookTestRouter) SendPacket(p simnet.Packet) error {
 // the client, so the client's packets are lost, retransmitted and probed for:
 // each connection's hook hears every event of the kinds it mirrors that the
 // connection's qlog trace records, the same, right after it, for STREAM,
-// DATAGRAM, RESET_STREAM and STOP_SENDING frames, ACKs, losses, probe
-// timeouts and the close.
+// DATAGRAM, RESET_STREAM and STOP_SENDING frames, ACKs, losses and the close;
+// and the packets the probe timeouts moved.
 func TestUrnetworkSendFlightHookHearsWhatQlogRecords(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clientLog := &sendFlightHookTestLog{}
@@ -439,19 +426,95 @@ func TestUrnetworkSendFlightHookHearsWhatQlogRecords(t *testing.T) {
 			{"received", []string{" ack["}},
 			{"received", []string{" stop("}},
 			{"lost", nil},
-			{"timer true", nil},
-			{"pto count 1", nil},
-			{"pto count 0", nil},
-			{"metrics", nil},
+			{"moved", nil},
 			{"closed", nil},
 		} {
 			require.True(t, sendFlightHookTestHas(calls, want.prefix, want.parts...), "the client's hook never heard %q with %q", want.prefix, want.parts)
 		}
-		// the metrics carry the packets in flight when they change
-		require.True(t, slices.ContainsFunc(calls, func(call string) bool {
-			return strings.HasPrefix(call, "metrics ") && call != "metrics 0"
-		}))
 		require.True(t, sendFlightHookTestHas(serverLog.hookCalls(), "sent", " stop("))
+	})
+}
+
+// A hook that stalls the connection's run loop once, as a process that gets no
+// CPU does, at the next packet the connection receives.
+type sendFlightHookTestStallHook struct {
+	sendFlightHookTestHook
+	stall atomic.Int64
+}
+
+func (self *sendFlightHookTestStallHook) ReceivedPacket(packet *SendFlightPacket) {
+	self.sendFlightHookTestHook.ReceivedPacket(packet)
+	time.Sleep(time.Duration(self.stall.Swap(0)))
+}
+
+// A client whose only outstanding packet is a DATAGRAM receives a packet and
+// stalls until both the ACK it owes and its probe timeout are due. The probe
+// timeout takes the DATAGRAM's packet, whose frame is dropped, and its first
+// probe holds only the ACK: the hook hears which packet was moved, before the
+// probe.
+func TestUrnetworkSendFlightHookHearsWhatAnAckOnlyProbeMoved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clientLog := &sendFlightHookTestLog{}
+		clientHook := &sendFlightHookTestStallHook{sendFlightHookTestHook: sendFlightHookTestHook{log: clientLog}}
+		clientAddr := &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 9001}
+		router := &sendFlightHookTestRouter{client: clientAddr}
+		network := &simnet.Simnet{Router: router}
+		linkSettings := simnet.NodeBiDiLinkSettings{Latency: 5 * time.Millisecond}
+		clientPacketConn := network.NewEndpoint(clientAddr, linkSettings)
+		serverPacketConn := network.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("192.0.2.2"), Port: 9002}, linkSettings)
+		require.NoError(t, network.Start())
+		defer func() {
+			require.NoError(t, clientPacketConn.Close())
+			require.NoError(t, serverPacketConn.Close())
+			require.NoError(t, network.Close())
+		}()
+
+		serverTls, clientTls := handshakeTraceTestTls(t)
+		ln, err := Listen(serverPacketConn, serverTls, &Config{EnableDatagrams: true, MaxIdleTimeout: time.Minute, DisablePathMTUDiscovery: true})
+		require.NoError(t, err)
+		defer ln.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		clientConn, err := Dial(ctx, clientPacketConn, serverPacketConn.LocalAddr(), clientTls, &Config{
+			EnableDatagrams:         true,
+			MaxIdleTimeout:          time.Minute,
+			DisablePathMTUDiscovery: true,
+			SendFlightHook: func(context.Context, bool, ConnectionID) SendFlightHook {
+				return clientHook
+			},
+		})
+		require.NoError(t, err)
+		serverConn, err := ln.Accept(ctx)
+		require.NoError(t, err)
+		// the handshake's packets are acknowledged
+		time.Sleep(time.Second)
+		synctest.Wait()
+		before := len(clientLog.hookCalls())
+
+		defer func() {
+			router.phase.Store(sendFlightHookTestPhaseNone)
+			clientConn.CloseWithError(0, "")
+			<-serverConn.Context().Done()
+		}()
+
+		router.phase.Store(sendFlightHookTestPhaseBlackhole)
+		require.NoError(t, clientConn.SendDatagram(make([]byte, 500)))
+		synctest.Wait()
+		clientHook.stall.Store(int64(500 * time.Millisecond))
+		require.NoError(t, serverConn.SendDatagram(make([]byte, 100)))
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		calls := clientLog.hookCalls()[before:]
+		sent := slices.IndexFunc(calls, func(call string) bool { return strings.HasSuffix(call, " datagram(500)") })
+		require.NotEqual(t, -1, sent, "%v", calls)
+		var datagramPn, datagramLength int
+		_, err = fmt.Sscanf(calls[sent], "sent %d %d", &datagramPn, &datagramLength)
+		require.NoError(t, err)
+		moved := slices.Index(calls, fmt.Sprintf("moved %d", datagramPn))
+		require.Greater(t, moved, sent, "%v", calls)
+		require.Less(t, moved+1, len(calls), "%v", calls)
+		require.True(t, strings.HasPrefix(calls[moved+1], "sent ") && strings.HasSuffix(calls[moved+1], " ack"), "the probe after the move was not an ACK alone: %v", calls)
 	})
 }
 
@@ -619,9 +682,7 @@ type sendFlightHookTestNoop struct{}
 func (sendFlightHookTestNoop) SentPacket(*SendFlightPacket)     {}
 func (sendFlightHookTestNoop) ReceivedPacket(*SendFlightPacket) {}
 func (sendFlightHookTestNoop) LostPacket(int64)                 {}
-func (sendFlightHookTestNoop) LossTimerUpdated(bool)            {}
-func (sendFlightHookTestNoop) PTOCountUpdated(uint32)           {}
-func (sendFlightHookTestNoop) MetricsUpdated(int)               {}
+func (sendFlightHookTestNoop) MovedPacket(int64)                {}
 func (sendFlightHookTestNoop) MTUUpdated(int)                   {}
 func (sendFlightHookTestNoop) Closed()                          {}
 
