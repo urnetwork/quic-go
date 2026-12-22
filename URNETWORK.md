@@ -21,6 +21,8 @@ with:
     `internal/congestion` and `internal/handshake`, with one call in
     `connection.go`;
   - a CONNECTION_CLOSE from a canceled dial, in `transport.go`;
+  - a packet the system has no room for, the added
+    `urnetwork_send_no_room.go`, in `send_queue.go`;
   - a census of timer changes, the added `urnetwork_timer_census.go`, with
     its counts in `receive_stream.go`, `send_stream.go`, `connection.go` and
     `http3/server_conn.go`;
@@ -78,7 +80,7 @@ The tests of the changes are the added `urnetwork_conn_timer_test.go`,
 `urnetwork_conn_group_linux_test.go`, `urnetwork_queue_limits_test.go`,
 `urnetwork_handshake_trace_test.go`,
 `urnetwork_canceled_dial_close_test.go`, `urnetwork_timer_census_test.go`,
-`urnetwork_send_flight_hook_test.go`,
+`urnetwork_send_flight_hook_test.go`, `urnetwork_send_no_room_test.go`,
 `http3/urnetwork_graceful_goaway_test.go`,
 `http3/urnetwork_read_header_timeout_test.go` and
 `http3/urnetwork_timer_census_test.go`; `go test -run
@@ -526,6 +528,26 @@ can never complete:
   returns, the server sees no close while the write is held, and sees the
   client's close once it is released; upstream writes no close, and a wait on
   the run loop with no bound never returns.
+
+## A packet the system has no room for
+
+macOS and iOS refuse a UDP write with ENOBUFS while the output queue of the
+interface is full, and Windows has WSAENOBUFS; Linux drops the packet without
+an error. Upstream ends the connection on every write error but EMSGSIZE, so a
+queue that was full for a moment in an upload closed the connection. The send
+queue now takes a write refused for want of room as a lost packet
+(`isSendNoRoomErr`): loss recovery sends it again, and congestion control slows
+down. Every other error still ends the connection at once. A queue that stays
+full ends it by its idle timeout, with only the probes of loss recovery written
+until then. `SendNoRoomCount` counts these packets for the process.
+
+### Tests
+
+`urnetwork_send_no_room_test.go`: the send queue goes on after the two errors
+and counts them, and ends on eleven others; a connection over a simulated
+network outlives three refused writes in an upload and delivers all of it; and
+one whose every write is refused ends by its idle timeout, with its writes
+counted.
 
 ## A census of timer changes
 

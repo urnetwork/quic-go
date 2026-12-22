@@ -92,7 +92,10 @@ func (h *sendQueue) Run() error {
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
-				if !isSendMsgSizeErr(err) {
+				if isSendNoRoomErr(err) {
+					// urnetwork: the packet is lost, and the connection goes on
+					sendNoRoomCount.Add(1)
+				} else if !isSendMsgSizeErr(err) {
 					return err
 				}
 			}
