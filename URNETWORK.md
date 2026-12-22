@@ -545,7 +545,10 @@ to 47 s with 20 s on both ends. The limit is that short because a window client
 of connect gives up an exit 12 s after its last acknowledgement while the exit's
 connection is up. A packet that gets through starts the limit anew, and at the
 limit the first refused packet is written once more, so a connection that has
-nothing else to send isn't ended for a queue that is free again.
+nothing else to send isn't ended for a queue that is free again. Of a refused
+batch (GSO, up to 20 KB) only the first packet is kept and written once more: it
+tells as well whether there is room, and loss recovery sends all of them again. A
+queue with room for a packet and none for a batch so keeps the connection.
 `SendNoRoomCount` counts these packets for the process, and a connection's
 `Config.SendNoRoomHook` is called for each of its own.
 
@@ -554,10 +557,12 @@ nothing else to send isn't ended for a queue that is free again.
 `urnetwork_send_no_room_test.go`, on a fake clock: the send queue goes on after
 the two errors and counts them, and ends on eleven others; it ends at the limit
 with the first error, starts the limit anew after a packet that gets through, and
-outlives a lone refused packet. A connection over a simulated network outlives
-three refused writes in an upload, and a queue that is full for 4 s, and
-delivers all of it; one whose every write is refused ends at the limit, with its
-writes counted, each told to the connection's hook.
+outlives a lone refused packet. Of a refused batch it keeps one packet: it
+outlives a queue that refuses batches alone, with each refusal counted, and ends
+at the limit when a single packet is refused too. A connection over a simulated
+network outlives three refused writes in an upload, and a queue that is full for
+4 s, and delivers all of it; one whose every write is refused ends at the limit,
+with its writes counted, each told to the connection's hook.
 
 The tests inject the error. It is from the systems' documentation and code, not
 from the field: 24 s of writes to loopback on macOS, 4.2 million packets with
