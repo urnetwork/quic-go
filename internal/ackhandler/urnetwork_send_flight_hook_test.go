@@ -25,6 +25,8 @@ import (
 // and each hook call written the same way, the hook's calls marked.
 type sendFlightHookTestLog struct {
 	entries []string
+	// the packets the hook heard moved, which the recorder doesn't hear
+	moved []string
 	// the packet numbers the test sent, in order: a call names a packet by
 	// its index here, as each handler skips packet numbers at random
 	sent []protocol.PacketNumber
@@ -45,16 +47,8 @@ func (self *sendFlightHookTestHook) LostPacket(packetNumber int64) {
 	self.log.entries = append(self.log.entries, "hook lost "+self.log.packet(packetNumber))
 }
 
-func (self *sendFlightHookTestHook) LossTimerUpdated(ptoExpired bool) {
-	self.log.entries = append(self.log.entries, fmt.Sprintf("hook timer %t", ptoExpired))
-}
-
-func (self *sendFlightHookTestHook) PTOCountUpdated(ptoCount uint32) {
-	self.log.entries = append(self.log.entries, fmt.Sprintf("hook pto count %d", ptoCount))
-}
-
-func (self *sendFlightHookTestHook) MetricsUpdated(packetsInFlight int) {
-	self.log.entries = append(self.log.entries, fmt.Sprintf("hook metrics %d", packetsInFlight))
+func (self *sendFlightHookTestHook) MovedPacket(packetNumber int64) {
+	self.log.moved = append(self.log.moved, self.log.packet(packetNumber))
 }
 
 // A recorder that writes the events the hook mirrors to the log.
@@ -68,13 +62,6 @@ func (self *sendFlightHookTestRecorder) RecordEvent(event qlogwriter.Event) {
 		if e.Header.PacketType == qlog.PacketType1RTT {
 			self.log.entries = append(self.log.entries, "qlog lost "+self.log.packet(int64(e.Header.PacketNumber)))
 		}
-	case qlog.LossTimerUpdated:
-		ptoExpired := e.Type == qlog.LossTimerUpdateTypeExpired && e.TimerType == qlog.TimerTypePTO && e.EncLevel == protocol.Encryption1RTT
-		self.log.entries = append(self.log.entries, fmt.Sprintf("qlog timer %t", ptoExpired))
-	case qlog.PTOCountUpdated:
-		self.log.entries = append(self.log.entries, fmt.Sprintf("qlog pto count %d", e.PTOCount))
-	case qlog.MetricsUpdated:
-		self.log.entries = append(self.log.entries, fmt.Sprintf("qlog metrics %d", e.PacketsInFlight))
 	}
 }
 
@@ -150,10 +137,10 @@ func driveSendFlightHookTestHandler(t *testing.T, sph SentPacketHandler, log *se
 	sph.MigratedPath(now, 1200)
 }
 
-// The hook hears every loss recovery event the recorder records, the same,
-// right after it; and a handler with no recorder makes the same hook calls,
-// so the hook doesn't depend on a recorder (the metrics compared with the
-// previous update included).
+// The hook hears every packet lost the recorder records, right after it, and
+// every packet a probe timeout or a path migration moved, which the recorder
+// doesn't; and a handler with no recorder makes the same hook calls, so the
+// hook doesn't depend on a recorder.
 func TestUrnetworkSentPacketHandlerSendFlightHookMirrorsQlog(t *testing.T) {
 	start := monotime.Now()
 	recordedLog := &sendFlightHookTestLog{}
@@ -169,12 +156,9 @@ func TestUrnetworkSentPacketHandlerSendFlightHookMirrorsQlog(t *testing.T) {
 		require.Equal(t, qlogEvent, hookCall, "entry %d", i)
 		hookCalls = append(hookCalls, hookCall)
 	}
-	for _, want := range []string{"lost #0", "lost #1", "lost #2", "lost #10", "lost #12", "timer true", "pto count 1", "pto count 2", "pto count 0", "timer false"} {
-		require.Contains(t, hookCalls, want)
-	}
-	require.True(t, slices.ContainsFunc(hookCalls, func(call string) bool {
-		return strings.HasPrefix(call, "metrics ") && call != "metrics 0"
-	}))
+	require.Equal(t, []string{"lost #0", "lost #1", "lost #2", "lost #10", "lost #12"}, hookCalls)
+	// the oldest by each probe timeout's probe, the last two by the migration
+	require.Equal(t, []string{"#14", "#15", "#19", "#20"}, recordedLog.moved)
 
 	hookOnlyLog := &sendFlightHookTestLog{}
 	driveSendFlightHookTestHandler(t, newSendFlightHookTestHandler(hookOnlyLog, false), hookOnlyLog, start)
@@ -185,16 +169,15 @@ func TestUrnetworkSentPacketHandlerSendFlightHookMirrorsQlog(t *testing.T) {
 		hookOnlyCalls = append(hookOnlyCalls, hookCall)
 	}
 	require.Equal(t, hookCalls, hookOnlyCalls)
+	require.Equal(t, recordedLog.moved, hookOnlyLog.moved)
 
 	SetSendFlightHook(nil, &sendFlightHookTestHook{log: hookOnlyLog})
 }
 
 type sendFlightHookTestNoop struct{}
 
-func (sendFlightHookTestNoop) LostPacket(int64)       {}
-func (sendFlightHookTestNoop) LossTimerUpdated(bool)  {}
-func (sendFlightHookTestNoop) PTOCountUpdated(uint32) {}
-func (sendFlightHookTestNoop) MetricsUpdated(int)     {}
+func (sendFlightHookTestNoop) LostPacket(int64)  {}
+func (sendFlightHookTestNoop) MovedPacket(int64) {}
 
 // A handler with a hook and no recorder allocates what one with neither does
 // for a packet sent and acknowledged: the hook's calls build no event.

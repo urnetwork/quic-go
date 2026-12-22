@@ -616,8 +616,8 @@ connect's send flight (`installQuicSendFlightWithLimits`) retains the STREAM
 and DATAGRAM data a connection of a phone's carrier sends until it is
 acknowledged or lost, and charges it to the carrier's budget. It must hear
 each 1-RTT packet sent with its frames, each ACK and STOP_SENDING received,
-each packet lost, the probe timeouts and what loss recovery does with them,
-for the connection's whole life. It heard them from the connection's qlog
+and each packet that was lost or that a probe timeout took the frames of, for
+the connection's whole life. It heard them from the connection's qlog
 events, and quic-go builds each event of a traced connection before a
 recorder sees it: about 3.2 KiB a stream message round trip on the iOS window
 carrier, for as long as the connection lived (2026-12-17).
@@ -627,24 +627,30 @@ as plain values. `Config.SendFlightHook` makes one for each connection, called
 as `Config.Tracer` is, with the same arguments, and `Conn.SendFlightHook`
 returns it. The hook is called where qlog records the events it mirrors, right
 after the qlog call when the connection has a recorder too, in the same
-order, whether or not it has one:
+order, whether or not it has one. `MovedPacket` mirrors none:
 
 | Call | qlog event | Where |
 |---|---|---|
 | `SentPacket` | `packet_sent` of a 1-RTT packet, every frame by kind: STREAM (stream, offset, length, fin), DATAGRAM (length), RESET_STREAM (stream, reliable size), ACK, CONNECTION_CLOSE, PING, STOP_SENDING, other | `connection_logging.go`, before loss recovery registers the packet |
 | `ReceivedPacket` | `packet_received` of a 1-RTT packet, its ACK (ranges) and STOP_SENDING (stream) frames in order | `connection.go`, `handleFrames`, once the frames are handled |
 | `LostPacket` | `packet_lost` of a 1-RTT packet | `sent_packet_handler.go`, `detectLostPackets` |
-| `LossTimerUpdated` | `loss_timer_updated`: set, cancelled or expired, and whether the 1-RTT probe timeout expired | `sent_packet_handler.go` |
-| `PTOCountUpdated` | `pto_count_updated` | `sent_packet_handler.go` |
-| `MetricsUpdated` | `metrics_updated`, with `packets_in_flight` when it changed and 0 when not | `sent_packet_handler.go`, `qlogMetricsUpdated` |
+| `MovedPacket` | none: a probe timeout or a path migration took an outstanding 1-RTT packet's frames | `sent_packet_handler.go`, `QueueProbePacket` and `MigratedPath` |
 | `MTUUpdated` | `mtu_updated` | `mtu_discoverer.go` |
 | `Closed` | `connection_closed`, unless the connection is recreated | `connection.go`, `handleCloseError` |
 
 So a flight fed by the hook and one fed by qlog hear the same at the same
-points, and release the same retained data (connect
-`TestQuicSendFlightHookReleasesWhatTheQlogPathReleases`). The send flight
-reads nothing of the Initial and Handshake packet number spaces: a 1-RTT probe
-timeout, where its tracking of probes starts, needs a confirmed handshake.
+points, and release the same retained data, once both are told of the packets
+moved (connect `TestQuicSendFlightHookReleasesWhatTheQlogPathReleases`).
+
+A probe timeout takes the oldest outstanding packet's frames
+(`QueueProbePacket`): STREAM and control frames go to retransmission, DATAGRAM
+frames are dropped. qlog doesn't record it, so until 2026-12-22 the hook
+mirrored `loss_timer_updated`, `pto_count_updated` and `metrics_updated`, and
+the send flight worked out what had moved from the packets in flight after
+each probe. It could not when the probe held nothing but an ACK, which changes
+no metric: the oldest packet held only a DATAGRAM, and an ACK was due. The
+flight then failed and closed the connection. `MovedPacket` says which packet
+moved, so the hook makes the three calls no more.
 
 The change:
 
@@ -659,13 +665,9 @@ The change:
   keep their own.
 - `internal/ackhandler/urnetwork_send_flight_hook.go`: the loss recovery
   calls, an interface the public hook's method set includes, and
-  `SetSendFlightHook`. `sent_packet_handler.go` makes each call right after
-  the qlog record of its event, as a block of its own, and computes the
-  metrics when it has a recorder or a hook (`lastMetrics` is shared, so a
-  hook hears what qlog records with or without a recorder). The probe
-  timeout's two events (`OnLossDetectionTimeout`) and a Retry's
-  (`ResetForRetry`), recorded in one block, are split so each hook call
-  follows its event.
+  `SetSendFlightHook`. `sent_packet_handler.go` makes each call as a block of
+  its own: `LostPacket` right after the qlog record, `MovedPacket` before the
+  packet's frames are queued for retransmission.
 - `connection.go`: the hook state embedded in `Conn`, the factory calls, the
   MTU discoverer's hook, the received packet's number and size, the
   collection in `handleFrames`, which keeps parsing a packet whose handling
@@ -688,19 +690,22 @@ and `internal/ackhandler/urnetwork_send_flight_hook_test.go`:
   packets and then blackholes the client for two seconds, each connection's
   hook, the client's and the server's, hears each event of the kinds it
   mirrors that the connection's qlog trace records, the same, right after it:
-  STREAM, DATAGRAM, RESET_STREAM and STOP_SENDING frames, ACK ranges, losses,
-  probe timeouts with their counts, the packets in flight and the close;
+  STREAM, DATAGRAM, RESET_STREAM and STOP_SENDING frames, ACK ranges, losses
+  and the close; and it hears the packets the probe timeouts moved;
+- a DATAGRAM is all a client has outstanding when its probe timeout expires,
+  with a received packet to acknowledge: the hook hears that packet moved, and
+  then a probe that holds only the ACK;
 - a handshake-only trace stops with the handshake and the hook hears the
   established connection and its close;
 - the factory is called once a connection with the arguments its tracer
   gets, the connection returns its hook, and a connection without one works;
 - telling the hook of a sent packet, and collecting and telling it of a
   received one, allocates nothing;
-- a sent packet handler makes each loss recovery call right after its qlog
-  record through reordering and time threshold losses, the loss timer, two
-  probe timeouts with their probes, their ACK and a path migration, and makes
-  the same calls with no recorder; with a hook and no recorder it allocates
-  what it does with neither.
+- a sent packet handler tells the hook of each packet lost right after its
+  qlog record, through reordering and time threshold losses and the loss
+  timer, and of each packet that two probe timeouts and a path migration
+  moved, and makes the same calls with no recorder; with a hook and no
+  recorder it allocates what it does with neither.
 
 The upstream suite passes with this change: `go test -short ./internal/ackhandler/ . ./http3/`.
 
