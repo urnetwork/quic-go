@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/qpack"
@@ -22,6 +23,9 @@ type RawServerConn struct {
 
 	idleTimeout time.Duration
 	idleTimer   *time.Timer
+	// urnetwork: the connection the idle timer closes, cleared when the
+	// connection has ended (URNETWORK.md)
+	idleTimerConn *atomic.Pointer[quic.Conn]
 
 	serverContext  context.Context
 	requestHandler http.Handler
@@ -60,11 +64,30 @@ func newRawServerConn(
 	}
 	c.rawConn = *newRawConn(conn, enableDatagrams, c.onStreamsEmpty, nil, qlogger, logger)
 	if idleTimeout > 0 {
+		// urnetwork: the timer ends with the connection, which it would else
+		// keep in memory for up to the idle timeout. The runtime can keep a
+		// stopped timer as long, so its function reaches the connection only
+		// through a pointer that the end clears (URNETWORK.md)
+		timerConn := &atomic.Pointer[quic.Conn]{}
+		timerConn.Store(conn)
+		c.idleTimerConn = timerConn
 		c.idleTimer = time.AfterFunc(idleTimeout, func() {
-			conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
+			if conn := timerConn.Load(); conn != nil {
+				conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
+			}
 		})
+		context.AfterFunc(conn.Context(), c.releaseIdleTimer)
 	}
 	return c
+}
+
+// urnetwork: stops the idle timer of a connection that has ended, for good. The
+// stop of a pending timer is counted for quic-go's timer census (URNETWORK.md)
+func (c *RawServerConn) releaseIdleTimer() {
+	if c.idleTimer.Stop() {
+		quic.TimerCensusStop(quic.TimerCensusSiteHTTP3IdleTimer)
+	}
+	c.idleTimerConn.Store(nil)
 }
 
 func (c *RawServerConn) onStreamsEmpty() {
@@ -72,6 +95,10 @@ func (c *RawServerConn) onStreamsEmpty() {
 		c.idleTimer.Reset(c.idleTimeout)
 		// urnetwork: counted for quic-go's timer census (URNETWORK.md)
 		quic.TimerCensusReset(quic.TimerCensusSiteHTTP3IdleTimer, c.idleTimeout)
+		// urnetwork: the last stream can end after the connection
+		if c.rawConn.conn.Context().Err() != nil {
+			c.releaseIdleTimer()
+		}
 	}
 }
 

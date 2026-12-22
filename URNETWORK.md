@@ -12,6 +12,7 @@ with:
     `http3/server.go`;
   - the header phase of an http3 request stream, in `http3/server.go` with
     `http3/server_conn.go`;
+  - the end of an http3 connection's idle timer, in `http3/server_conn.go`;
   - one transport over a group of sockets, the added
     `urnetwork_conn_group.go`;
   - per-connection queue limits, in `interface.go`, `config.go`,
@@ -84,6 +85,7 @@ The tests of the changes are the added `urnetwork_conn_timer_test.go`,
 `urnetwork_send_flight_hook_test.go`, `urnetwork_send_no_room_test.go`,
 `urnetwork_waiting_write_test.go`,
 `http3/urnetwork_graceful_goaway_test.go`,
+`http3/urnetwork_idle_timer_end_test.go`,
 `http3/urnetwork_read_header_timeout_test.go` and
 `http3/urnetwork_timer_census_test.go`; `go test -run
 '^TestUrnetwork' . ./http3/` runs them, and `go test -run '^TestUrnetwork'
@@ -294,6 +296,31 @@ With `ReadHeaderTimeout` unset, only the read of the field section changes.
 The upstream http3 suite passes with this change: `go test -count=1
 ./http3/...` here, with no `-trimpath`, since some of its tests read source
 paths at run time.
+
+## The end of an http3 connection's idle timer
+
+`RawServerConn` arms the connection's idle timer when it starts and when its
+last request stream ends. Upstream stops it only for a new stream and in
+`RawServerConn.CloseWithError`. So a connection that ended any other way, its
+peer's close or the QUIC idle timeout, left the timer pending, and a last
+stream that ended after the connection armed it again. The pending timer kept
+the ended connection in memory, with all that its streams had received and
+nobody had read, for up to `Server.IdleTimeout`.
+
+The change, in `http3/server_conn.go`: the timer stops when the connection's
+context ends, and `onStreamsEmpty` stops it again where that context has ended
+already. The runtime can keep a stopped timer, with its function, for the whole
+time it was armed for, so the function reaches the connection only through a
+pointer that is cleared at that stop. While the connection lives the timer is
+unchanged.
+
+### Tests
+
+`http3/urnetwork_idle_timer_end_test.go`: with an idle timeout of one hour, an
+ended connection is garbage once its handler has returned, whether its last
+request stream ended before the connection or after it, while the test holds
+the stopped timer, as the runtime can. Upstream still holds the connection
+after ten seconds in both, and so does a timer that is only stopped.
 
 ## One transport over a group of sockets
 
