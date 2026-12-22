@@ -27,6 +27,8 @@ type sendQueue struct {
 	runStopped  chan struct{} // runStopped when the run loop returns
 	available   chan struct{}
 	conn        sendConn
+	// urnetwork: told of each packet the system has no room for, nil for none
+	noRoomHook func()
 }
 
 var _ sender = &sendQueue{}
@@ -77,6 +79,9 @@ func (h *sendQueue) Available() <-chan struct{} {
 func (h *sendQueue) Run() error {
 	defer close(h.runStopped)
 	var shouldClose bool
+	// urnetwork: the packets the system has no room for
+	noRoom := sendNoRoom{hook: h.noRoomHook}
+	defer noRoom.end()
 	for {
 		if shouldClose && len(h.queue) == 0 {
 			return nil
@@ -86,15 +91,24 @@ func (h *sendQueue) Run() error {
 			h.closeCalled = nil // prevent this case from being selected again
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
+		case <-noRoom.limit:
+			if err := noRoom.tryAgain(h.conn); err != nil {
+				return err
+			}
 		case e := <-h.queue:
 			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
 				// This additional check enables:
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
-				if !isSendMsgSizeErr(err) {
+				if isSendNoRoomErr(err) {
+					// urnetwork: the packet is lost, and the connection goes on
+					noRoom.refused(err, e)
+				} else if !isSendMsgSizeErr(err) {
 					return err
 				}
+			} else {
+				noRoom.end()
 			}
 			e.buf.Release()
 			select {

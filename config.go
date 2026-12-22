@@ -143,5 +143,6 @@ func populateConfig(config *Config) *Config {
 		MaxDatagramReceiveQueueLen:       maxDatagramReceiveQueueLen,
 		Tracer:                           config.Tracer,
 		SendFlightHook:                   config.SendFlightHook,
+		SendNoRoomHook:                   config.SendNoRoomHook,
 	}
 }

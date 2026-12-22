@@ -21,6 +21,8 @@ with:
     `internal/congestion` and `internal/handshake`, with one call in
     `connection.go`;
   - a CONNECTION_CLOSE from a canceled dial, in `transport.go`;
+  - a packet the system has no room for, the added
+    `urnetwork_send_no_room.go`, in `send_queue.go`;
   - a census of timer changes, the added `urnetwork_timer_census.go`, with
     its counts in `receive_stream.go`, `send_stream.go`, `connection.go` and
     `http3/server_conn.go`;
@@ -78,7 +80,7 @@ The tests of the changes are the added `urnetwork_conn_timer_test.go`,
 `urnetwork_conn_group_linux_test.go`, `urnetwork_queue_limits_test.go`,
 `urnetwork_handshake_trace_test.go`,
 `urnetwork_canceled_dial_close_test.go`, `urnetwork_timer_census_test.go`,
-`urnetwork_send_flight_hook_test.go`,
+`urnetwork_send_flight_hook_test.go`, `urnetwork_send_no_room_test.go`,
 `http3/urnetwork_graceful_goaway_test.go`,
 `http3/urnetwork_read_header_timeout_test.go` and
 `http3/urnetwork_timer_census_test.go`; `go test -run
@@ -526,6 +528,41 @@ can never complete:
   returns, the server sees no close while the write is held, and sees the
   client's close once it is released; upstream writes no close, and a wait on
   the run loop with no bound never returns.
+
+## A packet the system has no room for
+
+macOS and iOS refuse a UDP write with ENOBUFS while the output queue of the
+interface is full, and Windows has WSAENOBUFS; Linux drops the packet without
+an error. Upstream ends the connection on every write error but EMSGSIZE, so a
+queue that was full for a moment in an upload closed the connection. The send
+queue now takes a write refused for want of room as a lost packet
+(`isSendNoRoomErr`): loss recovery sends it again, and congestion control slows
+down. Every other error still ends the connection at once. A queue that
+stays full for 5 s ends it too (`sendNoRoomLimit`), with the error of the first
+refusal: its idle timeout counts from the last packet that came, and the peer
+goes on sending until its own, so without the limit an upload stood still for up
+to 47 s with 20 s on both ends. The limit is that short because a window client
+of connect gives up an exit 12 s after its last acknowledgement while the exit's
+connection is up. A packet that gets through starts the limit anew, and at the
+limit the first refused packet is written once more, so a connection that has
+nothing else to send isn't ended for a queue that is free again.
+`SendNoRoomCount` counts these packets for the process, and a connection's
+`Config.SendNoRoomHook` is called for each of its own.
+
+### Tests
+
+`urnetwork_send_no_room_test.go`, on a fake clock: the send queue goes on after
+the two errors and counts them, and ends on eleven others; it ends at the limit
+with the first error, starts the limit anew after a packet that gets through, and
+outlives a lone refused packet. A connection over a simulated network outlives
+three refused writes in an upload, and a queue that is full for 4 s, and
+delivers all of it; one whose every write is refused ends at the limit, with its
+writes counted, each told to the connection's hook.
+
+The tests inject the error. It is from the systems' documentation and code, not
+from the field: 24 s of writes to loopback on macOS, 4.2 million packets with
+three sizes of the socket's send buffer, never got it, and no interface's queue
+was filled. `SendNoRoomCount` tells whether it happens.
 
 ## A census of timer changes
 
