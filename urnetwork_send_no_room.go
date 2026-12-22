@@ -22,6 +22,11 @@ import (
 // one of them that makes room for one of this connection's starts it anew. A
 // mobile link that stands still for a few seconds, between two cells, fits in
 // it too. It is as long as connect lets a write on a stream block.
+//
+// The limit takes any packet for a sign that the queue moves. If only small ones
+// get through and full ones are refused each time, every small one starts it
+// anew, and the connection goes on as on a path that loses full packets: loss
+// recovery and the idle timeout decide about it.
 const sendNoRoomLimit = 10 * time.Second
 
 // The packets of this process that the system had no room for
