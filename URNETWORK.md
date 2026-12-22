@@ -556,6 +556,11 @@ three refused writes in an upload, and a queue that is full for 9 s, and
 delivers all of it; one whose every write is refused ends at the limit, with its
 writes counted.
 
+The tests inject the error. It is from the systems' documentation and code, not
+from the field: 24 s of writes to loopback on macOS, 4.2 million packets with
+three sizes of the socket's send buffer, never got it, and no interface's queue
+was filled. `SendNoRoomCount` tells whether it happens.
+
 ## A census of timer changes
 
 A Reset of a Go runtime timer that is pending, or still in its P's heap as a
