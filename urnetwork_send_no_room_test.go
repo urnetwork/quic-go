@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -77,14 +78,17 @@ func TestUrnetworkSendQueueEndsOnEveryOtherError(t *testing.T) {
 // A send queue whose socket refuses a packet for want of room while full is set.
 type noRoomTestSendConn struct {
 	sendConn
-	full   atomic.Bool
-	errs   []error
-	writes []string
+	full atomic.Bool
+	// room for a packet, and none for a batch
+	batchesFull atomic.Bool
+	errs        []error
+	writes      []string
 }
 
-func (c *noRoomTestSendConn) Write(b []byte, _ uint16, _ protocol.ECN) error {
+func (c *noRoomTestSendConn) Write(b []byte, gsoSize uint16, _ protocol.ECN) error {
 	c.writes = append(c.writes, string(b))
-	if !c.full.Load() {
+	batch := 0 < gsoSize && int(gsoSize) < len(b)
+	if !c.full.Load() && !(batch && c.batchesFull.Load()) {
 		return nil
 	}
 	err := sendTestWriteErr(syscall.ENOBUFS)
@@ -318,5 +322,91 @@ func TestUrnetworkConnectionEndsOnAQueueThatStaysFull(t *testing.T) {
 		// peer's, one for each packet that came, and the last try
 		require.LessOrEqual(t, refused, 32+2*7+2+received+1)
 		require.Equal(t, refused, hookCalls.Load())
+	})
+}
+
+// Three packets of a batch, the last one short, and the first of them.
+func noRoomTestBatch() (batch string, first string) {
+	first = strings.Repeat("a", 1200)
+	return first + strings.Repeat("b", 1200) + strings.Repeat("c", 300), first
+}
+
+func sendNoRoomTestBatch(q sender, batch string) {
+	buf := getLargePacketBuffer()
+	buf.Data = append(buf.Data, batch...)
+	q.Send(buf, 1200, protocol.ECNNon)
+	synctest.Wait()
+}
+
+// Of a refused batch the queue keeps the first packet alone, and tries that one
+// at the limit: a batch can be 20 KB.
+func TestUrnetworkSendQueueKeepsOnePacketOfABatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &noRoomTestSendConn{}
+		conn.full.Store(true)
+		q, _, done := runNoRoomTestSendQueue(conn)
+		batch, first := noRoomTestBatch()
+		sendNoRoomTestBatch(q, batch)
+		conn.full.Store(false)
+		time.Sleep(2 * sendNoRoomLimit)
+		synctest.Wait()
+		q.Close()
+		require.NoError(t, <-done)
+		require.Equal(t, []string{batch, first}, conn.writes)
+	})
+}
+
+// A queue with room for a packet and none for a batch does not end the
+// connection: the one packet tried at the limit gets through. Each refused batch
+// is still counted, for the process and for the connection's hook.
+func TestUrnetworkSendQueueOutlivesAQueueThatRefusesBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &noRoomTestSendConn{}
+		conn.batchesFull.Store(true)
+		q := newSendQueue(conn).(*sendQueue)
+		var hookCount atomic.Int64
+		q.noRoomHook = func() { hookCount.Add(1) }
+		done := make(chan error, 1)
+		go func() { done <- q.Run() }()
+		startCount := SendNoRoomCount()
+		batch, first := noRoomTestBatch()
+		wantWrites := []string{}
+		for round := range int64(3) {
+			sendNoRoomTestBatch(q, batch)
+			require.Equal(t, round+1, hookCount.Load())
+			time.Sleep(sendNoRoomLimit + time.Millisecond)
+			synctest.Wait()
+			require.Empty(t, done, "round %d", round)
+			wantWrites = append(wantWrites, batch, first)
+		}
+		q.Close()
+		require.NoError(t, <-done)
+		require.Equal(t, wantWrites, conn.writes)
+		require.Equal(t, int64(3), hookCount.Load())
+		require.Equal(t, uint64(3), SendNoRoomCount()-startCount)
+	})
+}
+
+// A queue that is full for a single packet too ends the connection at the limit,
+// with the refused batch's error.
+func TestUrnetworkSendQueueEndsAtTheLimitAfterARefusedBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &noRoomTestSendConn{}
+		conn.full.Store(true)
+		q, send, done := runNoRoomTestSendQueue(conn)
+		started := time.Now()
+		startCount := SendNoRoomCount()
+		batch, first := noRoomTestBatch()
+		sendNoRoomTestBatch(q, batch)
+		time.Sleep(3 * time.Second)
+		send("second")
+		time.Sleep(sendNoRoomLimit - 3*time.Second - time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, done)
+		err := <-done
+		require.Equal(t, sendNoRoomLimit, time.Since(started))
+		require.Same(t, conn.errs[0], err)
+		require.Equal(t, []string{batch, "second", first}, conn.writes)
+		require.Equal(t, uint64(3), SendNoRoomCount()-startCount)
 	})
 }

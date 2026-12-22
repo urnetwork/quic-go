@@ -34,7 +34,8 @@ import (
 // The limit takes any packet for a sign that the queue moves. If only small ones
 // get through and full ones are refused each time, every small one starts it
 // anew, and the connection goes on as on a path that loses full packets: loss
-// recovery and the idle timeout decide about it.
+// recovery and the idle timeout decide about it. The write tried again at the
+// limit is one packet, also where the refused one was a batch.
 const sendNoRoomLimit = 5 * time.Second
 
 // The packets of this process that the system had no room for
@@ -68,11 +69,11 @@ type sendNoRoom struct {
 	// fires at the limit of the run, nil outside of one
 	limit <-chan time.Time
 	timer *time.Timer
-	// the first refusal's error, and a copy of its packet
-	err     error
-	data    []byte
-	gsoSize uint16
-	ecn     protocol.ECN
+	// the first refusal's error, and a copy of its packet: of a batch, which can
+	// be 20 KB where the system segments it, the first packet
+	err  error
+	data []byte
+	ecn  protocol.ECN
 }
 
 // refused counts a refused packet, and begins the run with it if there is none.
@@ -82,8 +83,13 @@ func (r *sendNoRoom) refused(err error, e queueEntry) {
 		return
 	}
 	r.err = err
-	// the queue releases the packet's buffer
-	r.data, r.gsoSize, r.ecn = bytes.Clone(e.buf.Data), e.gsoSize, e.ecn
+	// the queue releases the packet's buffer. One packet tells as well as its
+	// batch whether there is room: loss recovery sends them all again.
+	data := e.buf.Data
+	if 0 < e.gsoSize {
+		data = data[:min(len(data), int(e.gsoSize))]
+	}
+	r.data, r.ecn = bytes.Clone(data), e.ecn
 	r.timer = time.NewTimer(sendNoRoomLimit)
 	r.limit = r.timer.C
 }
@@ -100,7 +106,7 @@ func (r *sendNoRoom) count() {
 // gets through, and the connection if it doesn't: the error is the first
 // refusal's then, or the write's own if that is another one.
 func (r *sendNoRoom) tryAgain(conn sendConn) error {
-	err := conn.Write(r.data, r.gsoSize, r.ecn)
+	err := conn.Write(r.data, 0, r.ecn)
 	if err != nil && !isSendMsgSizeErr(err) {
 		if isSendNoRoomErr(err) {
 			r.count()
