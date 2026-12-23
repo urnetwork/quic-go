@@ -207,6 +207,15 @@ type Config struct {
 	// that writes the connection's packets, so it must not block, and must not
 	// close the connection. Connections that share the config share the hook.
 	SendNoRoomHook func()
+	// DatagramReceiveDropped is called for each received DATAGRAM frame a
+	// connection drops because its receive queue is full
+	// (MaxDatagramReceiveQueueLen), with the length of the frame's payload
+	// (URNETWORK.md). It is called on the connection's run loop, with no lock
+	// held, so it may read from the connection. While it runs the connection
+	// processes and sends no packet, so it must return at once: it must not
+	// block, as SendDatagram and a stream's Write can, and must not close the
+	// connection. Connections that share the config share the function.
+	DatagramReceiveDropped func(byteCount int)
 }
 
 // ClientInfo contains information about an incoming connection attempt.

@@ -569,6 +569,7 @@ func (c *Conn) preSetup() {
 
 	c.datagramQueue = newDatagramQueueWithLimits(c.scheduleSending, c.logger,
 		c.config.MaxDatagramSendQueueLen, c.config.MaxDatagramReceiveQueueLen)
+	c.datagramQueue.rcvDropped = c.config.DatagramReceiveDropped
 	c.connState.Version = c.version
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/urnetwork/quic-go/internal/protocol"
 	"github.com/urnetwork/quic-go/internal/utils"
@@ -95,6 +96,61 @@ func TestUrnetworkDatagramQueueConfiguredLengths(t *testing.T) {
 		_, err := queue.Receive(t.Context())
 		require.ErrorIs(t, err, closed, "frames beyond the receive queue length were kept")
 	})
+}
+
+// A full receive queue tells of each frame it drops, with its payload's length,
+// and of no other; nothing is told without a function, and telling allocates
+// nothing.
+func TestUrnetworkDatagramReceiveDropped(t *testing.T) {
+	queue := newDatagramQueueWithLimits(func() {}, utils.DefaultLogger, 3, 5)
+	var dropped []int
+	queue.rcvDropped = func(byteCount int) { dropped = append(dropped, byteCount) }
+	for i := range 7 {
+		queue.HandleDatagramFrame(&wire.DatagramFrame{Data: make([]byte, 10+i)})
+	}
+	require.Equal(t, []int{15, 16}, dropped)
+	_, err := queue.Receive(t.Context())
+	require.NoError(t, err)
+	queue.HandleDatagramFrame(&wire.DatagramFrame{Data: make([]byte, 20)})
+	require.Equal(t, []int{15, 16}, dropped, "a frame the queue had room for was told")
+
+	var count int
+	queue.rcvDropped = func(byteCount int) { count += byteCount }
+	f := &wire.DatagramFrame{Data: make([]byte, 10)}
+	require.Zero(t, testing.AllocsPerRun(100, func() { queue.HandleDatagramFrame(f) }))
+	require.Equal(t, 1010, count)
+	queue.rcvDropped = nil
+	queue.HandleDatagramFrame(f)
+	require.Equal(t, 1010, count)
+}
+
+// The function hears a drop with no lock held, so it may read the connection's
+// DATAGRAMs and statistics.
+func TestUrnetworkDatagramReceiveDroppedMayReadTheConnection(t *testing.T) {
+	var tc *testConnection
+	var read []byte
+	tc = newServerTestConnection(t, nil, &Config{
+		DisablePathMTUDiscovery:    true,
+		EnableDatagrams:            true,
+		MaxDatagramReceiveQueueLen: 2,
+		DatagramReceiveDropped: func(int) {
+			tc.conn.ConnectionStats()
+			read, _ = tc.conn.ReceiveDatagram(t.Context())
+		},
+	}, false)
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		for i := range 3 {
+			tc.conn.handleDatagramFrame(&wire.DatagramFrame{Data: []byte{byte(1 + i)}})
+		}
+	}()
+	select {
+	case <-handled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the function waits for the lock of the queue that called it")
+	}
+	require.Equal(t, []byte{1}, read)
 }
 
 // A connection drops a packet beyond its configured unprocessed-packet limit.
