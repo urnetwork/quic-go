@@ -15,8 +15,9 @@ with:
   - the end of an http3 connection's idle timer, in `http3/server_conn.go`;
   - one transport over a group of sockets, the added
     `urnetwork_conn_group.go`;
-  - per-connection queue limits, in `interface.go`, `config.go`,
-    `datagram_queue.go` and `connection.go`, with `config_test.go`;
+  - per-connection queue limits, and a hook for the DATAGRAMs a full receive
+    queue drops, in `interface.go`, `config.go`, `datagram_queue.go` and
+    `connection.go`, with `config_test.go`;
   - a trace of the handshake only, the added `urnetwork_handshake_trace.go`
     and `urnetwork_stop_recording.go` in `internal/ackhandler`,
     `internal/congestion` and `internal/handshake`, with one call in
@@ -433,6 +434,13 @@ The change:
   `newDatagramQueueWithLimits` takes; `newDatagramQueue` keeps upstream's.
   The constants keep their upstream names as the defaults.
 
+A full receive queue drops the newest DATAGRAM frame, and upstream says so only
+in a debug log line. An application that reads late, as connect's DATAGRAM
+reader does while its client has no room, must count what it lost there.
+`Config.DatagramReceiveDropped` is called for each frame dropped, with its
+payload's length, on the connection's run loop once the queue's lock is
+released. Nothing changes for a connection without it.
+
 ### Tests
 
 `urnetwork_queue_limits_test.go`, run with `go test -run '^TestUrnetwork' .`
@@ -443,13 +451,16 @@ at the repository root:
 - a connection's DATAGRAM queue takes its config's lengths, and upstream's
   without them;
 - a send queue of three admits three frames and blocks the fourth until one
-  leaves; a receive queue of five keeps five of seven frames;
+  leaves; a receive queue of five keeps five of seven frames, and tells of the
+  two it drops, with their lengths, and of no other, without an allocation;
+- a function told of a drop can read the connection's DATAGRAMs and statistics;
 - a connection with a limit of 40 keeps 40 unprocessed packets and drops the
   41st, as upstream drops the 257th.
 
-`config_test.go` lists the three fields in `configWithNonZeroNonFunctionFields`,
-which fails on a field it does not know, and checks their defaults in
-`TestConfigDefaultValues`.
+`config_test.go` lists the fields in `configWithNonZeroNonFunctionFields`,
+which fails on a field it does not know, checks the defaults of the three
+lengths in `TestConfigDefaultValues`, and that a config's clone and its
+populated copy keep the function in `TestConfigClone`.
 
 ## A trace of the handshake only
 

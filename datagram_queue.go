@@ -37,6 +37,9 @@ type datagramQueue struct {
 	// so payloads are received into free buffers (HandleDatagramFrame)
 	rcvReleases atomic.Bool
 	rcvd        chan struct{} // used to notify Receive that a new datagram was received
+	// urnetwork: told of each frame the full receive queue drops
+	// (Config.DatagramReceiveDropped), nil for none
+	rcvDropped func(byteCount int)
 
 	closeErr error
 	closed   chan struct{}
@@ -159,6 +162,9 @@ func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
 	h.rcvMx.Unlock()
 	if !queued && h.logger.Debug() {
 		h.logger.Debugf("Discarding received DATAGRAM frame (%d bytes payload)", len(f.Data))
+	}
+	if !queued && h.rcvDropped != nil {
+		h.rcvDropped(len(f.Data))
 	}
 }
 

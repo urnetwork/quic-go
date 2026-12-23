@@ -86,7 +86,7 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 		}
 
 		switch fn := typ.Field(i).Name; fn {
-		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "SendFlightHook", "SendNoRoomHook":
+		case "GetConfigForClient", "RequireAddressValidation", "GetLogWriter", "AllowConnectionWindowIncrease", "Tracer", "SendFlightHook", "SendNoRoomHook", "DatagramReceiveDropped":
 			// Can't compare functions.
 		case "Versions":
 			f.Set(reflect.ValueOf([]Version{1, 2, 3}))
@@ -144,6 +144,7 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 func TestConfigClone(t *testing.T) {
 	t.Run("function fields", func(t *testing.T) {
 		var calledAllowConnectionWindowIncrease, calledTracer, calledSendFlightHook, calledSendNoRoomHook bool
+		var datagramReceiveDropped int
 		c1 := &Config{
 			GetConfigForClient:            func(info *ClientInfo) (*Config, error) { return nil, assert.AnError },
 			AllowConnectionWindowIncrease: func(*Conn, uint64) bool { calledAllowConnectionWindowIncrease = true; return true },
@@ -155,7 +156,8 @@ func TestConfigClone(t *testing.T) {
 				calledSendFlightHook = true
 				return nil
 			},
-			SendNoRoomHook: func() { calledSendNoRoomHook = true },
+			SendNoRoomHook:         func() { calledSendNoRoomHook = true },
+			DatagramReceiveDropped: func(byteCount int) { datagramReceiveDropped += byteCount },
 		}
 		c2 := c1.Clone()
 		c2.AllowConnectionWindowIncrease(nil, 1234)
@@ -168,6 +170,9 @@ func TestConfigClone(t *testing.T) {
 		require.True(t, calledSendFlightHook)
 		c2.SendNoRoomHook()
 		require.True(t, calledSendNoRoomHook)
+		c2.DatagramReceiveDropped(3)
+		populateConfig(c2).DatagramReceiveDropped(4)
+		require.Equal(t, 7, datagramReceiveDropped)
 	})
 
 	t.Run("non-function fields", func(t *testing.T) {

@@ -144,5 +144,6 @@ func populateConfig(config *Config) *Config {
 		Tracer:                           config.Tracer,
 		SendFlightHook:                   config.SendFlightHook,
 		SendNoRoomHook:                   config.SendNoRoomHook,
+		DatagramReceiveDropped:           config.DatagramReceiveDropped,
 	}
 }
