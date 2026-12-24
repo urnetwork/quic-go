@@ -876,7 +876,9 @@ func (s *baseServer) handleNewConn(conn *wrappedConn) {
 			conn.closeWithTransportError(ConnectionRefused)
 			return
 		case <-conn.Context().Done():
-			return
+			if !urnetworkIsClosed(conn.earlyConnReady()) {
+				return
+			}
 		case <-conn.earlyConnReady():
 		}
 	} else {
@@ -886,7 +888,9 @@ func (s *baseServer) handleNewConn(conn *wrappedConn) {
 			conn.closeWithTransportError(ConnectionRefused)
 			return
 		case <-conn.Context().Done():
-			return
+			if !urnetworkIsClosed(conn.HandshakeComplete()) {
+				return
+			}
 		case <-conn.HandshakeComplete():
 		}
 	}

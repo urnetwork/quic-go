@@ -23,6 +23,8 @@ with:
     `internal/congestion` and `internal/handshake`, with one call in
     `connection.go`;
   - a CONNECTION_CLOSE from a canceled dial, in `transport.go`;
+  - a connection that ends before it is queued for Accept, in `server.go`
+    with the added `urnetwork_accept_ended.go`;
   - a packet the system has no room for, the added
     `urnetwork_send_no_room.go`, in `send_queue.go`;
   - a Write that waits at Close, in `send_stream.go`;
@@ -85,6 +87,7 @@ The tests of the changes are the added `urnetwork_conn_timer_test.go`,
 `urnetwork_canceled_dial_close_test.go`, `urnetwork_timer_census_test.go`,
 `urnetwork_send_flight_hook_test.go`, `urnetwork_send_no_room_test.go`,
 `urnetwork_waiting_write_test.go`,
+`urnetwork_accept_ended_test.go`,
 `http3/urnetwork_graceful_goaway_test.go`,
 `http3/urnetwork_idle_timer_end_test.go`,
 `http3/urnetwork_read_header_timeout_test.go` and
@@ -568,6 +571,27 @@ can never complete:
   returns, the server sees no close while the write is held, and sees the
   client's close once it is released; upstream writes no close, and a wait on
   the run loop with no bound never returns.
+
+## A connection that ends before it is queued
+
+For each new connection the server starts a goroutine that waits until the
+handshake completes (for a `ListenEarly`, until the connection is ready), or the
+connection ends, and then queues it for `Accept`. On a busy host the goroutine
+can run only after both have happened, and its select then takes one of the two
+at random. So it was chance whether `Accept` returned a connection that its
+client closed right after the handshake. One that ends while it waits in the
+queue is always returned.
+
+The change, in `server.go`: when the connection has ended, the goroutine asks
+whether it was ready before that, and then queues it. One that ended before it
+was ready stays out of the queue, as before.
+
+### Tests
+
+`urnetwork_accept_ended_test.go`: as many connections as the queue holds, each
+completed and then ended, are all queued, for a `Listen` and for a
+`ListenEarly`; one that ended before it was ready is not. Upstream's
+`TestClosedConnectionsInAcceptQueue` waits for such a connection.
 
 ## A packet the system has no room for
 
