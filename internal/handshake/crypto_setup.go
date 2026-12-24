@@ -87,7 +87,7 @@ func NewCryptoSetupClient(
 		version,
 	)
 
-	tlsConf = setupConfigForClient(tlsConf)
+	tlsConf = urnetworkConfigForClient(setupConfigForClient(tlsConf))
 	cs.tlsConf = tlsConf
 	cs.allow0RTT = enable0RTT
 
