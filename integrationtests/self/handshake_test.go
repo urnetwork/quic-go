@@ -19,6 +19,9 @@ import (
 	"github.com/urnetwork/quic-go/internal/protocol"
 	"github.com/urnetwork/quic-go/internal/qerr"
 	"github.com/urnetwork/quic-go/internal/qtls"
+	"github.com/urnetwork/quic-go/qlog"
+	"github.com/urnetwork/quic-go/qlogwriter"
+	"github.com/urnetwork/quic-go/testutils/events"
 
 	"github.com/stretchr/testify/require"
 )
@@ -262,39 +265,79 @@ func TestHandshakeFailsWithoutClientCert(t *testing.T) {
 	})
 }
 
+// serverConnEvents tells of a server connection's completed handshake and of its
+// end. It is the trace of that connection.
+type serverConnEvents struct {
+	handshakeComplete chan struct{}
+	closed            chan struct{}
+}
+
+func (e *serverConnEvents) RecordEvent(ev qlogwriter.Event) {
+	switch ev.(type) {
+	case qlog.ALPNInformation: // recorded once the handshake completes
+		close(e.handshakeComplete)
+	case qlog.ConnectionClosed:
+		close(e.closed)
+	}
+}
+
+func (e *serverConnEvents) Close() error { return nil }
+
 func TestClosedConnectionsInAcceptQueue(t *testing.T) {
 	dialer := &quic.Transport{Conn: newUDPConnLocalhost(t)}
 	defer dialer.Close()
 
-	server, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), getQuicConfig(nil))
+	serverConns := make(chan *serverConnEvents, 2)
+	server, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), getQuicConfig(&quic.Config{
+		Tracer: func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace {
+			serverConn := &serverConnEvents{handshakeComplete: make(chan struct{}), closed: make(chan struct{})}
+			serverConns <- serverConn
+			return &events.Trace{Recorder: serverConn}
+		},
+	}))
 	require.NoError(t, err)
 	defer server.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
+	waitFor := func(event <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-event:
+		case <-ctx.Done():
+			t.Fatalf("timeout waiting for %s", what)
+		}
+	}
 	// Create first connection
 	conn1, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
 	require.NoError(t, err)
+	serverConn1 := <-serverConns
 	conn2, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
 	require.NoError(t, err)
 	defer conn2.CloseWithError(0, "")
-	// close the first connection
+	// Close the first connection. Dial returned once the client's handshake completed.
+	// A client closed before its last handshake message left never completes the server's,
+	// and Accept doesn't return that connection.
+	waitFor(serverConn1.handshakeComplete, "the server to complete the first connection's handshake")
 	const appErrCode quic.ApplicationErrorCode = 12345
 	require.NoError(t, conn1.CloseWithError(appErrCode, ""))
-
-	time.Sleep(scaleDuration(25 * time.Millisecond)) // wait for connections to be queued and closed
+	waitFor(serverConn1.closed, "the server to close the first connection")
 
 	// accept all connections, and find the closed one
-	var closedConn *quic.Conn
-	for range 2 {
-		conn, err := server.Accept(ctx)
+	conns := make([]*quic.Conn, 2)
+	for i := range conns {
+		conns[i], err = server.Accept(ctx)
 		require.NoError(t, err)
-		if conn.Context().Err() != nil {
-			require.Nil(t, closedConn, "only expected a single closed connection")
-			closedConn = conn
-		}
 	}
-	require.NotNil(t, closedConn, "expected one closed connection")
+	closedConn, openConn := conns[0], conns[1]
+	select {
+	case <-conns[0].Context().Done():
+	case <-conns[1].Context().Done():
+		closedConn, openConn = conns[1], conns[0]
+	case <-ctx.Done():
+		t.Fatal("expected one closed connection")
+	}
+	require.NoError(t, openConn.Context().Err(), "only expected a single closed connection")
 
 	_, err = closedConn.AcceptStream(context.Background())
 	var appErr *quic.ApplicationError

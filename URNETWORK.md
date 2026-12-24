@@ -594,7 +594,9 @@ was ready stays out of the queue, as before.
 `urnetwork_accept_ended_test.go`: as many connections as the queue holds, each
 completed and then ended, are all queued, for a `Listen` and for a
 `ListenEarly`; one that ended before it was ready is not. Upstream's
-`TestClosedConnectionsInAcceptQueue` waits for such a connection.
+`TestClosedConnectionsInAcceptQueue` accepts such a connection. Here it waits
+for the server to complete the handshake and to process the close, in place of a
+fixed 25 ms.
 
 ## A packet the system has no room for
 
