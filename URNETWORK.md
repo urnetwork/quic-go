@@ -63,6 +63,9 @@ with:
     `FreeListStats`), in `internal/utils/urnetwork_free_list.go` and each
     list's `Register`, their items' heap from a copy of the runtime's size
     classes, the added `internal/utils/urnetwork_size_classes.go`;
+  - a session state of its own for each client connection, the added
+    `internal/handshake/urnetwork_session_state.go`, with one call in
+    `internal/handshake/crypto_setup.go`;
   - the qlog code version read for the first trace header, not at init, in
     `qlogwriter/trace.go`;
 - its own module path. Every internal import names
@@ -1112,6 +1115,27 @@ ios network extension links, built as the sdk builds the extension's for its
 init budget (`TestIosExtensionInitAllocationBudget`) and run with
 `GODEBUG=inittrace=1`, stay within their budgets, the root package's 3,984
 bytes among them (27,600 when the lists learned their sizes by allocating).
+
+## A session state for each client connection
+
+crypto/tls hands every connection that resumes a session the one state its cache
+holds. A connection that does without 0-RTT says so by setting that state's
+`EarlyData` to false, and crypto/tls then reads it to decide whether to offer
+0-RTT. So connections that resumed the same session at the same time raced on
+it, and one dialed with `Dial` took 0-RTT from one dialed with `DialEarly`,
+whichever came first.
+
+The change: `NewCryptoSetupClient` puts the config's session cache in a wrapper
+that hands out a copy of the state. The cached one is never written, and the
+caller's config keeps its own cache. The ticket, `Extra` and all other values are
+the cached ones.
+
+### Tests
+
+`internal/handshake/urnetwork_session_state_test.go`: of two connections held at
+the event that hands them the same session, the one that asks for 0-RTT gets it,
+whichever continues first; two that continue at once hold two states; and the
+copy's encoding and ticket are the cached ones.
 
 ## The qlog code version
 
