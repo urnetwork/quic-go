@@ -23,6 +23,8 @@ with:
     `internal/congestion` and `internal/handshake`, with one call in
     `connection.go`;
   - a CONNECTION_CLOSE from a canceled dial, in `transport.go`;
+  - a connection that ends before it is queued for Accept, in `server.go`
+    with the added `urnetwork_accept_ended.go`;
   - a packet the system has no room for, the added
     `urnetwork_send_no_room.go`, in `send_queue.go`;
   - a Write that waits at Close, in `send_stream.go`;
@@ -61,6 +63,9 @@ with:
     `FreeListStats`), in `internal/utils/urnetwork_free_list.go` and each
     list's `Register`, their items' heap from a copy of the runtime's size
     classes, the added `internal/utils/urnetwork_size_classes.go`;
+  - a session state of its own for each client connection, the added
+    `internal/handshake/urnetwork_session_state.go`, with one call in
+    `internal/handshake/crypto_setup.go`;
   - the qlog code version read for the first trace header, not at init, in
     `qlogwriter/trace.go`;
 - its own module path. Every internal import names
@@ -85,6 +90,7 @@ The tests of the changes are the added `urnetwork_conn_timer_test.go`,
 `urnetwork_canceled_dial_close_test.go`, `urnetwork_timer_census_test.go`,
 `urnetwork_send_flight_hook_test.go`, `urnetwork_send_no_room_test.go`,
 `urnetwork_waiting_write_test.go`,
+`urnetwork_accept_ended_test.go`,
 `http3/urnetwork_graceful_goaway_test.go`,
 `http3/urnetwork_idle_timer_end_test.go`,
 `http3/urnetwork_read_header_timeout_test.go` and
@@ -568,6 +574,29 @@ can never complete:
   returns, the server sees no close while the write is held, and sees the
   client's close once it is released; upstream writes no close, and a wait on
   the run loop with no bound never returns.
+
+## A connection that ends before it is queued
+
+For each new connection the server starts a goroutine that waits until the
+handshake completes (for a `ListenEarly`, until the connection is ready), or the
+connection ends, and then queues it for `Accept`. On a busy host the goroutine
+can run only after both have happened, and its select then takes one of the two
+at random. So it was chance whether `Accept` returned a connection that its
+client closed right after the handshake. One that ends while it waits in the
+queue is always returned.
+
+The change, in `server.go`: when the connection has ended, the goroutine asks
+whether it was ready before that, and then queues it. One that ended before it
+was ready stays out of the queue, as before.
+
+### Tests
+
+`urnetwork_accept_ended_test.go`: as many connections as the queue holds, each
+completed and then ended, are all queued, for a `Listen` and for a
+`ListenEarly`; one that ended before it was ready is not. Upstream's
+`TestClosedConnectionsInAcceptQueue` accepts such a connection. Here it waits
+for the server to complete the handshake and to process the close, in place of a
+fixed 25 ms.
 
 ## A packet the system has no room for
 
@@ -1088,6 +1117,27 @@ ios network extension links, built as the sdk builds the extension's for its
 init budget (`TestIosExtensionInitAllocationBudget`) and run with
 `GODEBUG=inittrace=1`, stay within their budgets, the root package's 3,984
 bytes among them (27,600 when the lists learned their sizes by allocating).
+
+## A session state for each client connection
+
+crypto/tls hands every connection that resumes a session the one state its cache
+holds. A connection that does without 0-RTT says so by setting that state's
+`EarlyData` to false, and crypto/tls then reads it to decide whether to offer
+0-RTT. So connections that resumed the same session at the same time raced on
+it, and one dialed with `Dial` took 0-RTT from one dialed with `DialEarly`,
+whichever came first.
+
+The change: `NewCryptoSetupClient` puts the config's session cache in a wrapper
+that hands out a copy of the state. The cached one is never written, and the
+caller's config keeps its own cache. The ticket, `Extra` and all other values are
+the cached ones.
+
+### Tests
+
+`internal/handshake/urnetwork_session_state_test.go`: of two connections held at
+the event that hands them the same session, the one that asks for 0-RTT gets it,
+whichever continues first; two that continue at once hold two states; and the
+copy's encoding and ticket are the cached ones.
 
 ## The qlog code version
 
