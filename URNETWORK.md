@@ -63,8 +63,8 @@ with:
     `FreeListStats`), in `internal/utils/urnetwork_free_list.go` and each
     list's `Register`, their items' heap from a copy of the runtime's size
     classes, the added `internal/utils/urnetwork_size_classes.go`;
-  - an upstream correction of the loss detection timer that came after v0.61.0,
-    in `internal/ackhandler/sent_packet_handler.go`;
+  - two upstream corrections of the loss detection timer that came after
+    v0.61.0, in `internal/ackhandler/sent_packet_handler.go`;
   - a session state of its own for each client connection, the added
     `internal/handshake/urnetwork_session_state.go`, with one call in
     `internal/handshake/crypto_setup.go`;
@@ -1122,16 +1122,21 @@ bytes among them (27,600 when the lists learned their sizes by allocating).
 
 ## The loss detection timer
 
-Upstream's correction 46be075b (#6410), which came after v0.61.0: the PTO timer
-isn't armed while a loss time is set (RFC 9002, Appendix A.8). An update to an
-upstream version that has it takes upstream's file.
+Two upstream corrections that came after v0.61.0:
+
+- 46be075b (#6410): the PTO timer isn't armed while a loss time is set
+  (RFC 9002, Appendix A.8);
+- 9e5983c6 (#6518): the loss timer isn't canceled while a loss time is set.
+
+An update to an upstream version that has them takes upstream's file.
 
 ### Tests
 
 Upstream's, in `internal/ackhandler/sent_packet_handler_test.go`, and
 `internal/ackhandler/urnetwork_loss_timer_test.go`: after each timeout the
 timer is ahead with a path probe outstanding, and over random sequences of
-packets, probes, losses and migrations no timer fires twice at one time.
+packets, probes, losses and migrations no timer fires twice at one time and
+the timer is set while a packet has a loss time.
 
 ## A session state for each client connection
 

@@ -59,7 +59,7 @@ func TestSentPacketHandlerTimerMovesOnWithAPathProbe(t *testing.T) {
 // Random sequences of packets, probes, losses and migrations over links whose round trip
 // time is steady or not: no timer of a packet number space fires twice at one time.
 // Different ones do: a packet is lost, and the probe timeout that waited for this has
-// passed as well.
+// passed as well. The timer is set while a packet has a loss time.
 func TestSentPacketHandlerTimerMovesOn(t *testing.T) {
 	for seed := range uint64(500) {
 		r := rand.New(rand.NewPCG(seed, 0))
@@ -157,6 +157,8 @@ func TestSentPacketHandlerTimerMovesOn(t *testing.T) {
 				fired := map[alarmTimer]bool{}
 				for {
 					at := sph.GetLossDetectionTimeout()
+					lossTime, _ := sph.(*sentPacketHandler).getLossTimeAndSpace()
+					require.False(t, at.IsZero() && !lossTime.IsZero(), "seed %d: a packet has a loss time, and the timer is not set", seed)
 					ackedAt, encLevel := nextAck()
 					if !ackedAt.IsZero() && !ackedAt.After(until) && (at.IsZero() || ackedAt.Before(at)) {
 						now = max(now, ackedAt)
