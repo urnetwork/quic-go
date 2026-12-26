@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/urnetwork/quic-go/internal/protocol"
-	"github.com/urnetwork/quic-go/qlogwriter/jsontext"
+	"github.com/urnetwork/quic-go/v2026/internal/protocol"
+	"github.com/urnetwork/quic-go/v2026/qlogwriter/jsontext"
 )
 
 type ConnectionID = protocol.ConnectionID
@@ -34,7 +34,7 @@ func codeVersion() string {
 			return
 		}
 		for _, d := range info.Deps {
-			if d.Path == "github.com/urnetwork/quic-go" {
+			if d.Path == "github.com/urnetwork/quic-go/v2026" {
 				quicGoVersion = d.Version
 				if d.Replace != nil {
 					if len(d.Replace.Version) > 0 {
