@@ -624,6 +624,17 @@ func TestSentPacketHandlerDelayBasedLossDetection(t *testing.T) {
 	require.Len(t, packets.Lost, 1)
 	sph.OnLossDetectionTimeout(sph.GetLossDetectionTimeout())
 	require.Equal(t, []protocol.PacketNumber{pn1, pn2, pn3}, packets.Lost)
+
+	// the timer is also armed if only an MTU probe is left
+	sendPacket(t, now, true)
+	pn5 := sendPacket(t, now, false)
+	_, err = sph.ReceivedAck(
+		&wire.AckFrame{AckRanges: ackRanges(pn5)},
+		protocol.EncryptionInitial,
+		now.Add(time.Second),
+	)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(time.Second*9/8), sph.GetLossDetectionTimeout())
 }
 
 func TestSentPacketHandlerPacketBasedLossDetection(t *testing.T) {
@@ -1349,6 +1360,34 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	)
 	_, err = sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns[0])}, protocol.Encryption1RTT, now.Add(100*time.Millisecond))
 	require.NoError(t, err)
+}
+
+func TestSentPacketHandlerPathProbeBeforeLossTime(t *testing.T) {
+	const rtt = 100 * time.Millisecond
+	rttStats := utils.NewRTTStats()
+	for range 20 { // reduce the mean deviation
+		rttStats.UpdateRTT(rtt, 0)
+	}
+	sph := NewSentPacketHandler(0, 1200, rttStats, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger)
+	sph.DropPackets(protocol.EncryptionInitial, monotime.Now())
+	sph.DropPackets(protocol.EncryptionHandshake, monotime.Now())
+
+	var packets packetTracker
+	sendPacket := func(ti monotime.Time, isPathProbe bool) protocol.PacketNumber {
+		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
+		sph.SentPacket(ti, pn, protocol.InvalidPacketNumber, nil, []Frame{packets.NewPingFrame(pn)}, protocol.Encryption1RTT, protocol.ECNNon, 1200, false, isPathProbe)
+		return pn
+	}
+
+	start := monotime.Now()
+	sendPacket(start, true)
+	now := start.Add(pathProbePacketLossTimeout - rtt - 5*time.Millisecond)
+	sendPacket(now, false)
+	pn := sendPacket(now, false)
+	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pn)}, protocol.Encryption1RTT, now.Add(rtt))
+	require.NoError(t, err)
+	// the PTO expires before the path probe, but the loss time is set
+	require.Equal(t, start.Add(pathProbePacketLossTimeout), sph.GetLossDetectionTimeout())
 }
 
 func TestSentPacketHandlerPathProbe(t *testing.T) {
