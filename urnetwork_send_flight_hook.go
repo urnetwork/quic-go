@@ -3,9 +3,9 @@ package quic
 import (
 	"context"
 
-	"github.com/urnetwork/quic-go/internal/ackhandler"
-	"github.com/urnetwork/quic-go/internal/protocol"
-	"github.com/urnetwork/quic-go/internal/wire"
+	"github.com/urnetwork/quic-go/v2026/internal/ackhandler"
+	"github.com/urnetwork/quic-go/v2026/internal/protocol"
+	"github.com/urnetwork/quic-go/v2026/internal/wire"
 )
 
 // A SendFlightHook follows the frames a connection sends through their

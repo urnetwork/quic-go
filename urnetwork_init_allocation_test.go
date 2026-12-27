@@ -31,16 +31,16 @@ import (
 var urnetworkInitByteBudgets = map[string]int64{
 	// 3,984 bytes; 27,600 while the free lists learned the heap of their
 	// items by allocating one of each size (utils.AllocatedByteCount)
-	"github.com/urnetwork/quic-go": 4032,
+	"github.com/urnetwork/quic-go/v2026": 4032,
 	// 3,472 bytes; 5,120 before
-	"github.com/urnetwork/quic-go/internal/wire": 3520,
+	"github.com/urnetwork/quic-go/v2026/internal/wire": 3520,
 	// 2,592 bytes; 2,672 before
-	"github.com/urnetwork/quic-go/internal/ackhandler": 2624,
+	"github.com/urnetwork/quic-go/v2026/internal/ackhandler": 2624,
 	// 2,560 bytes
-	"github.com/urnetwork/quic-go/internal/handshake": 2624,
+	"github.com/urnetwork/quic-go/v2026/internal/handshake": 2624,
 	// nothing, so no line; 1,864 bytes while it read the build info at init,
 	// which lists more modules in the extension: 13,848 bytes there
-	"github.com/urnetwork/quic-go/qlogwriter": 0,
+	"github.com/urnetwork/quic-go/v2026/qlogwriter": 0,
 }
 
 // The budget of all the quic-go packages' inits together, the ones above
@@ -98,7 +98,7 @@ func TestUrnetworkInitAllocationBudget(t *testing.T) {
 			t.Fatalf("read the init trace line %q: %v", line, err)
 		}
 		initByteCounts[match[1]] += byteCount
-		if match[1] == "github.com/urnetwork/quic-go" || strings.HasPrefix(match[1], "github.com/urnetwork/quic-go/") {
+		if match[1] == "github.com/urnetwork/quic-go/v2026" || strings.HasPrefix(match[1], "github.com/urnetwork/quic-go/") {
 			quicInitByteCount += byteCount
 		}
 	}
