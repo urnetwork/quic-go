@@ -3,7 +3,7 @@ package quic
 import (
 	"time"
 
-	"github.com/urnetwork/quic-go/internal/monotime"
+	"github.com/urnetwork/quic-go/v2026/internal/monotime"
 )
 
 // urnetwork: the timers of a connection's run loop (URNETWORK.md, "The run
