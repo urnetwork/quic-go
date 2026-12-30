@@ -14,14 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/urnetwork/quic-go"
-	quicproxy "github.com/urnetwork/quic-go/integrationtests/tools/proxy"
-	"github.com/urnetwork/quic-go/internal/protocol"
-	"github.com/urnetwork/quic-go/internal/qerr"
-	"github.com/urnetwork/quic-go/internal/qtls"
-	"github.com/urnetwork/quic-go/qlog"
-	"github.com/urnetwork/quic-go/qlogwriter"
-	"github.com/urnetwork/quic-go/testutils/events"
+	"github.com/urnetwork/quic-go/v2026"
+	quicproxy "github.com/urnetwork/quic-go/v2026/integrationtests/tools/proxy"
+	"github.com/urnetwork/quic-go/v2026/internal/protocol"
+	"github.com/urnetwork/quic-go/v2026/internal/qerr"
+	"github.com/urnetwork/quic-go/v2026/internal/qtls"
+	"github.com/urnetwork/quic-go/v2026/qlog"
+	"github.com/urnetwork/quic-go/v2026/qlogwriter"
+	"github.com/urnetwork/quic-go/v2026/testutils/events"
 
 	"github.com/stretchr/testify/require"
 )

@@ -5,10 +5,10 @@
 package main
 
 import (
-	_ "github.com/urnetwork/quic-go"
-	_ "github.com/urnetwork/quic-go/http3"
-	_ "github.com/urnetwork/quic-go/qlog"
-	_ "github.com/urnetwork/quic-go/qlogwriter"
+	_ "github.com/urnetwork/quic-go/v2026"
+	_ "github.com/urnetwork/quic-go/v2026/http3"
+	_ "github.com/urnetwork/quic-go/v2026/qlog"
+	_ "github.com/urnetwork/quic-go/v2026/qlogwriter"
 )
 
 func main() {}
