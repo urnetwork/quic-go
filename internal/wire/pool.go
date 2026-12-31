@@ -3,8 +3,8 @@ package wire
 import (
 	"unsafe"
 
-	"github.com/urnetwork/quic-go/internal/protocol"
-	"github.com/urnetwork/quic-go/internal/utils"
+	"github.com/urnetwork/quic-go/v2026/internal/protocol"
+	"github.com/urnetwork/quic-go/v2026/internal/utils"
 )
 
 // urnetwork: free STREAM frames are kept across collections, up to a count,

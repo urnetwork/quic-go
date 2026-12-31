@@ -1,6 +1,6 @@
 package quic
 
-import "github.com/urnetwork/quic-go/internal/utils"
+import "github.com/urnetwork/quic-go/v2026/internal/utils"
 
 // urnetwork: the process's free lists of packet buffers, STREAM frames, sent
 // packets, DATAGRAM buffers and frames and window update frames
